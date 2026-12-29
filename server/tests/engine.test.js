@@ -417,3 +417,366 @@ test('simultaneous Undo requests produce gap-free sequential events and pages en
     await db.close();
   }
 });
+
+async function setupThreeUsers() {
+  const db = await createPgliteDatabase();
+  const sA = await createSession(db, 'Alice');
+  const sB = await createSession(db, 'Bob');
+  const sC = await createSession(db, 'Carol');
+  const sessionA = { id: sA.sessionId, nickname: sA.nickname, token: sA.sessionToken };
+  const sessionB = { id: sB.sessionId, nickname: sB.nickname, token: sB.sessionToken };
+  const sessionC = { id: sC.sessionId, nickname: sC.nickname, token: sC.sessionToken };
+  const { board, pages } = await createBoard(db, { title: 'Three-User Conflict', session: sessionA });
+  return { db, sessionA, sessionB, sessionC, boardId: board.id, pageId: pages[0].id };
+}
+
+test('regression: Undo-dismissed update keeps effect_active=true so A cannot overwrite B newer work', async () => {
+  const { db, sessionA, sessionB, sessionC, boardId, pageId } = await setupThreeUsers();
+  try {
+    const rectRes = await createObject(db, {
+      boardId,
+      pageId,
+      clientOpId: crypto.randomUUID(),
+      type: 'rect',
+      props: makeRect({ x: 0, y: 10 }),
+      session: sessionA,
+    });
+    const rectId = rectRes.object.id;
+
+    await updateObject(db, {
+      boardId,
+      clientOpId: crypto.randomUUID(),
+      objectId: rectId,
+      patch: { x: 100 },
+      session: sessionA,
+    });
+    await updateObject(db, {
+      boardId,
+      clientOpId: crypto.randomUUID(),
+      objectId: rectId,
+      patch: { x: 200 },
+      session: sessionB,
+    });
+    await updateObject(db, {
+      boardId,
+      clientOpId: crypto.randomUUID(),
+      objectId: rectId,
+      patch: { x: 300 },
+      session: sessionC,
+    });
+
+    // B attempts Undo -> conflicts with C -> B explicitly dismisses
+    const bConflict = await undoAction(db, { boardId, session: sessionB });
+    assert.equal(bConflict.status, 'conflict');
+    const bDismiss = await dismissConflict(db, {
+      boardId,
+      actionId: bConflict.actionId,
+      session: sessionB,
+    });
+    assert.equal(bDismiss.status, 'dismissed');
+
+    // Verify DB invariant: invalidated from Undo keeps effect_active=true
+    const bRow = await db.query(`SELECT state, effect_active FROM user_actions WHERE id = $1`, [
+      bConflict.actionId,
+    ]);
+    assert.equal(bRow.rows[0].state, 'invalidated');
+    assert.equal(bRow.rows[0].effect_active, true);
+
+    // C undoes their update -> restores x=200
+    const cUndo = await undoAction(db, { boardId, session: sessionC });
+    assert.equal(cUndo.status, 'applied');
+    assert.equal(cUndo.object.props.x, 200);
+
+    // A attempts Undo -> MUST conflict, MUST NOT overwrite B's x=200 back to 0
+    const beforeA = await getBoardSnapshot(db, boardId, sessionA.id);
+    assert.equal(beforeA.historySummary.nextUndo.hasConflict, true);
+
+    const aUndo = await undoAction(db, { boardId, session: sessionA });
+    assert.equal(aUndo.status, 'conflict');
+    assert.match(aUndo.reason, /Bob \(dismissed action\)/i);
+    assert.equal(aUndo.historySummary.canRedo, false);
+
+    const afterA = await getBoardSnapshot(db, boardId, sessionA.id);
+    assert.equal(afterA.board.currentSeq, beforeA.board.currentSeq);
+    assert.equal(afterA.objects[0].props.x, 200);
+  } finally {
+    await db.close();
+  }
+});
+
+test('regression: Redo-dismissed update keeps effect_active=false and causes no phantom conflict', async () => {
+  const { db, sessionA, sessionB, sessionC, boardId, pageId } = await setupThreeUsers();
+  try {
+    const rectRes = await createObject(db, {
+      boardId,
+      pageId,
+      clientOpId: crypto.randomUUID(),
+      type: 'rect',
+      props: makeRect({ x: 0, y: 10 }),
+      session: sessionA,
+    });
+    const rectId = rectRes.object.id;
+
+    await updateObject(db, {
+      boardId,
+      clientOpId: crypto.randomUUID(),
+      objectId: rectId,
+      patch: { x: 100 },
+      session: sessionA,
+    });
+    await updateObject(db, {
+      boardId,
+      clientOpId: crypto.randomUUID(),
+      objectId: rectId,
+      patch: { x: 200 },
+      session: sessionB,
+    });
+    assert.equal((await undoAction(db, { boardId, session: sessionB })).status, 'applied');
+
+    await updateObject(db, {
+      boardId,
+      clientOpId: crypto.randomUUID(),
+      objectId: rectId,
+      patch: { x: 300 },
+      session: sessionC,
+    });
+
+    // B attempts Redo -> conflicts with C -> B explicitly dismisses Redo entry
+    const bRedoConflict = await redoAction(db, { boardId, session: sessionB });
+    assert.equal(bRedoConflict.status, 'conflict');
+    const bDismiss = await dismissConflict(db, {
+      boardId,
+      actionId: bRedoConflict.actionId,
+      session: sessionB,
+    });
+    assert.equal(bDismiss.status, 'dismissed');
+
+    // Verify DB invariant: invalidated from Redo keeps effect_active=false
+    const bRow = await db.query(`SELECT state, effect_active FROM user_actions WHERE id = $1`, [
+      bRedoConflict.actionId,
+    ]);
+    assert.equal(bRow.rows[0].state, 'invalidated');
+    assert.equal(bRow.rows[0].effect_active, false);
+
+    // C undoes -> x=100; A can now cleanly undo back to x=0 without phantom conflict
+    assert.equal((await undoAction(db, { boardId, session: sessionC })).object.props.x, 100);
+    const aUndo = await undoAction(db, { boardId, session: sessionA });
+    assert.equal(aUndo.status, 'applied');
+    assert.equal(aUndo.object.props.x, 0);
+  } finally {
+    await db.close();
+  }
+});
+
+test('regression: Undo-dismissed edit protects earlier create Undo and delete Redo', async () => {
+  const { db, sessionA, sessionB, sessionC, boardId, pageId } = await setupThreeUsers();
+  try {
+    // Case 1: create Undo protected after B dismisses fill edit and C undoes
+    const rect1 = await createObject(db, {
+      boardId,
+      pageId,
+      clientOpId: crypto.randomUUID(),
+      type: 'rect',
+      props: makeRect({ x: 10, fill: '#bfdbfe' }),
+      session: sessionA,
+    });
+    await updateObject(db, {
+      boardId,
+      clientOpId: crypto.randomUUID(),
+      objectId: rect1.object.id,
+      patch: { fill: '#fca5a5' },
+      session: sessionB,
+    });
+    await updateObject(db, {
+      boardId,
+      clientOpId: crypto.randomUUID(),
+      objectId: rect1.object.id,
+      patch: { fill: '#bbf7d0' },
+      session: sessionC,
+    });
+    const bConf1 = await undoAction(db, { boardId, session: sessionB });
+    assert.equal(bConf1.status, 'conflict');
+    await dismissConflict(db, { boardId, actionId: bConf1.actionId, session: sessionB });
+    await undoAction(db, { boardId, session: sessionC });
+
+    const aUndoCreate = await undoAction(db, { boardId, session: sessionA });
+    assert.equal(aUndoCreate.status, 'conflict');
+    const snap1 = await getBoardSnapshot(db, boardId, sessionA.id);
+    assert.equal(snap1.objects.find((o) => o.id === rect1.object.id).props.fill, '#fca5a5');
+
+    // Case 2: delete Redo protected after B dismisses move and C undoes
+    const rect2 = await createObject(db, {
+      boardId,
+      pageId,
+      clientOpId: crypto.randomUUID(),
+      type: 'rect',
+      props: makeRect({ x: 0 }),
+      session: sessionA,
+    });
+    await deleteObject(db, {
+      boardId,
+      clientOpId: crypto.randomUUID(),
+      objectId: rect2.object.id,
+      session: sessionA,
+    });
+    await undoAction(db, { boardId, session: sessionA }); // delete now in A's redo stack
+
+    await updateObject(db, {
+      boardId,
+      clientOpId: crypto.randomUUID(),
+      objectId: rect2.object.id,
+      patch: { x: 222 },
+      session: sessionB,
+    });
+    await updateObject(db, {
+      boardId,
+      clientOpId: crypto.randomUUID(),
+      objectId: rect2.object.id,
+      patch: { x: 333 },
+      session: sessionC,
+    });
+    const bConf2 = await undoAction(db, { boardId, session: sessionB });
+    assert.equal(bConf2.status, 'conflict');
+    await dismissConflict(db, { boardId, actionId: bConf2.actionId, session: sessionB });
+    assert.equal((await undoAction(db, { boardId, session: sessionC })).object.props.x, 222);
+
+    const aRedoDelete = await redoAction(db, { boardId, session: sessionA });
+    assert.equal(aRedoDelete.status, 'conflict');
+    const snap2 = await getBoardSnapshot(db, boardId, sessionA.id);
+    const survived = snap2.objects.find((o) => o.id === rect2.object.id);
+    assert.ok(survived, 'Rectangle must NOT be deleted over B dismissed move');
+    assert.equal(survived.props.x, 222);
+  } finally {
+    await db.close();
+  }
+});
+
+test('regression: own dismissed edit still protects own create Undo, and branch-invalidated redo causes no conflict', async () => {
+  const { db, sessionA, sessionB, boardId, pageId } = await setup();
+  try {
+    // Own dismissed update still protects own create even after B undoes
+    const rect1 = await createObject(db, {
+      boardId,
+      pageId,
+      clientOpId: crypto.randomUUID(),
+      type: 'rect',
+      props: makeRect({ x: 0 }),
+      session: sessionA,
+    });
+    await updateObject(db, {
+      boardId,
+      clientOpId: crypto.randomUUID(),
+      objectId: rect1.object.id,
+      patch: { x: 100 },
+      session: sessionA,
+    });
+    await updateObject(db, {
+      boardId,
+      clientOpId: crypto.randomUUID(),
+      objectId: rect1.object.id,
+      patch: { x: 200 },
+      session: sessionB,
+    });
+    const aConf = await undoAction(db, { boardId, session: sessionA });
+    assert.equal(aConf.status, 'conflict');
+    await dismissConflict(db, { boardId, actionId: aConf.actionId, session: sessionA });
+    assert.equal((await undoAction(db, { boardId, session: sessionB })).object.props.x, 100);
+
+    const aUndoCreate = await undoAction(db, { boardId, session: sessionA });
+    assert.equal(aUndoCreate.status, 'conflict');
+
+    // Branch-invalidated redo entry keeps effect_active=false and allows A to undo create
+    const rect2 = await createObject(db, {
+      boardId,
+      pageId,
+      clientOpId: crypto.randomUUID(),
+      type: 'rect',
+      props: makeRect({ x: 0 }),
+      session: sessionA,
+    });
+    await updateObject(db, {
+      boardId,
+      clientOpId: crypto.randomUUID(),
+      objectId: rect2.object.id,
+      patch: { x: 150 },
+      session: sessionB,
+    });
+    await undoAction(db, { boardId, session: sessionB });
+    await createObject(db, {
+      boardId,
+      pageId,
+      clientOpId: crypto.randomUUID(),
+      type: 'circle',
+      props: makeCircle(),
+      session: sessionB,
+    });
+    const invalidatedRows = await db.query(
+      `SELECT effect_active FROM user_actions WHERE target_object_id = $1 AND actor_id = $2`,
+      [rect2.object.id, sessionB.id],
+    );
+    assert.equal(invalidatedRows.rows[0].effect_active, false);
+
+    // Dismiss A's blocked rect1? No, create rect2 was A's latest applied action.
+    const undoRect2 = await undoAction(db, { boardId, session: sessionA });
+    assert.equal(undoRect2.status, 'applied');
+    assert.equal(undoRect2.title, 'Add rectangle');
+  } finally {
+    await db.close();
+  }
+});
+
+test('regression: schema migration accurately backfills effect_active for pre-existing invalidated rows', async () => {
+  const { db, sessionA, sessionB, sessionC, boardId, pageId } = await setupThreeUsers();
+  try {
+    const rect = await createObject(db, {
+      boardId,
+      pageId,
+      clientOpId: crypto.randomUUID(),
+      type: 'rect',
+      props: makeRect({ x: 0 }),
+      session: sessionA,
+    });
+    await updateObject(db, {
+      boardId,
+      clientOpId: crypto.randomUUID(),
+      objectId: rect.object.id,
+      patch: { x: 100 },
+      session: sessionB,
+    });
+    await updateObject(db, {
+      boardId,
+      clientOpId: crypto.randomUUID(),
+      objectId: rect.object.id,
+      patch: { x: 200 },
+      session: sessionC,
+    });
+    const bConf = await undoAction(db, { boardId, session: sessionB });
+    await dismissConflict(db, { boardId, actionId: bConf.actionId, session: sessionB });
+
+    const cUndo = await undoAction(db, { boardId, session: sessionC });
+    await createObject(db, {
+      boardId,
+      pageId,
+      clientOpId: crypto.randomUUID(),
+      type: 'circle',
+      props: makeCircle(),
+      session: sessionC,
+    });
+
+    // Simulate an older DB without effect_active column and re-run schema.sql migration
+    await db.query(`ALTER TABLE user_actions DROP COLUMN effect_active`);
+    await db.initSchema();
+
+    const rows = await db.query(
+      `SELECT id, state, effect_active FROM user_actions WHERE id = ANY($1::uuid[])`,
+      [[bConf.actionId, cUndo.actionId]],
+    );
+    const byId = new Map(rows.rows.map((r) => [r.id, r]));
+    assert.equal(byId.get(bConf.actionId).state, 'invalidated');
+    assert.equal(byId.get(bConf.actionId).effect_active, true);
+    assert.equal(byId.get(cUndo.actionId).state, 'invalidated');
+    assert.equal(byId.get(cUndo.actionId).effect_active, false);
+  } finally {
+    await db.close();
+  }
+});

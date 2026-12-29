@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS user_actions (
   before_props JSONB,
   after_props JSONB,
   state TEXT NOT NULL CHECK (state IN ('applied', 'undone', 'invalidated')),
+  effect_active BOOLEAN NOT NULL DEFAULT TRUE,
   created_seq BIGINT NOT NULL,
   last_event_seq BIGINT NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -78,6 +79,29 @@ CREATE TABLE IF NOT EXISTS board_events (
   PRIMARY KEY (board_id, seq)
 );
 
+-- Idempotent migration for existing databases created before effect_active was introduced.
+-- Reconstructs effect_active from the append-only board_events log so Undo-dismissed
+-- invalidated rows stay TRUE while Redo-dismissed / branch-invalidated rows stay FALSE.
+ALTER TABLE user_actions
+  ADD COLUMN IF NOT EXISTS effect_active BOOLEAN;
+
+UPDATE user_actions ua
+SET effect_active = COALESCE(
+  (
+    SELECT be.event_type <> 'undo'
+    FROM board_events be
+    WHERE be.board_id = ua.board_id AND be.action_id = ua.id
+    ORDER BY be.seq DESC
+    LIMIT 1
+  ),
+  ua.state = 'applied'
+)
+WHERE ua.effect_active IS NULL;
+
+ALTER TABLE user_actions
+  ALTER COLUMN effect_active SET NOT NULL,
+  ALTER COLUMN effect_active SET DEFAULT TRUE;
+
 CREATE INDEX IF NOT EXISTS idx_boards_updated
   ON boards (updated_at DESC);
 
@@ -92,8 +116,11 @@ CREATE INDEX IF NOT EXISTS idx_board_objects_active
 CREATE INDEX IF NOT EXISTS idx_user_actions_actor_stack
   ON user_actions (board_id, actor_id, state, stack_pos DESC);
 
-CREATE INDEX IF NOT EXISTS idx_user_actions_target_applied
-  ON user_actions (target_object_id, state, created_seq);
+DROP INDEX IF EXISTS idx_user_actions_target_applied;
+
+CREATE INDEX IF NOT EXISTS idx_user_actions_target_effective
+  ON user_actions (target_object_id, created_seq)
+  WHERE effect_active = TRUE;
 
 CREATE INDEX IF NOT EXISTS idx_board_events_board_created
   ON board_events (board_id, seq DESC);

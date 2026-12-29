@@ -186,12 +186,12 @@ async function detectConflict(tx, action, obj, mode) {
   }
 
   const otherRes = await tx.query(
-    `SELECT ua.id, ua.actor_id, ua.kind, ua.title, ua.after_props, ua.created_seq,
+    `SELECT ua.id, ua.actor_id, ua.kind, ua.title, ua.after_props, ua.state, ua.created_seq,
             COALESCE(s.nickname, 'another user') AS actor_name
      FROM user_actions ua
      LEFT JOIN sessions s ON s.id = ua.actor_id
      WHERE ua.target_object_id = $1
-       AND ua.state = 'applied'
+       AND ua.effect_active = TRUE
        AND ua.id <> $2
        AND ua.created_seq > $3
      ORDER BY ua.created_seq ASC`,
@@ -199,7 +199,10 @@ async function detectConflict(tx, action, obj, mode) {
   );
   const others = otherRes.rows;
 
-  const actorLabel = (row) => (row.actor_id === action.actor_id ? 'you' : row.actor_name);
+  const actorLabel = (row) => {
+    const base = row.actor_id === action.actor_id ? 'you' : row.actor_name;
+    return row.state === 'invalidated' ? `${base} (dismissed action)` : base;
+  };
 
   if (mode === 'undo') {
     if (action.kind === 'create') {
@@ -774,8 +777,8 @@ export async function createObject(db, { boardId, pageId, clientOpId, objectId, 
 
     await tx.query(
       `INSERT INTO user_actions
-        (id, board_id, page_id, actor_id, client_op_id, stack_pos, kind, title, target_object_id, before_props, after_props, state, created_seq, last_event_seq)
-       VALUES ($1, $2, $3, $4, $5, $6, 'create', $7, $8, NULL, $9, 'applied', $10, $10)`,
+        (id, board_id, page_id, actor_id, client_op_id, stack_pos, kind, title, target_object_id, before_props, after_props, state, effect_active, created_seq, last_event_seq)
+       VALUES ($1, $2, $3, $4, $5, $6, 'create', $7, $8, NULL, $9, 'applied', TRUE, $10, $10)`,
       [
         actionId,
         boardId,
@@ -893,8 +896,8 @@ export async function updateObject(db, { boardId, clientOpId, objectId, patch, t
 
     await tx.query(
       `INSERT INTO user_actions
-        (id, board_id, page_id, actor_id, client_op_id, stack_pos, kind, title, target_object_id, before_props, after_props, state, created_seq, last_event_seq)
-       VALUES ($1, $2, $3, $4, $5, $6, 'update', $7, $8, $9, $10, 'applied', $11, $11)`,
+        (id, board_id, page_id, actor_id, client_op_id, stack_pos, kind, title, target_object_id, before_props, after_props, state, effect_active, created_seq, last_event_seq)
+       VALUES ($1, $2, $3, $4, $5, $6, 'update', $7, $8, $9, $10, 'applied', TRUE, $11, $11)`,
       [
         actionId,
         boardId,
@@ -989,8 +992,8 @@ export async function deleteObject(db, { boardId, clientOpId, objectId, title, s
 
     await tx.query(
       `INSERT INTO user_actions
-        (id, board_id, page_id, actor_id, client_op_id, stack_pos, kind, title, target_object_id, before_props, after_props, state, created_seq, last_event_seq)
-       VALUES ($1, $2, $3, $4, $5, $6, 'delete', $7, $8, $9, NULL, 'applied', $10, $10)`,
+        (id, board_id, page_id, actor_id, client_op_id, stack_pos, kind, title, target_object_id, before_props, after_props, state, effect_active, created_seq, last_event_seq)
+       VALUES ($1, $2, $3, $4, $5, $6, 'delete', $7, $8, $9, NULL, 'applied', TRUE, $10, $10)`,
       [
         actionId,
         boardId,
@@ -1133,7 +1136,7 @@ export async function undoAction(db, { boardId, session }) {
 
     await tx.query(
       `UPDATE user_actions
-       SET state = 'undone', last_event_seq = $2
+       SET state = 'undone', effect_active = FALSE, last_event_seq = $2
        WHERE id = $1`,
       [action.id, nextSeq],
     );
@@ -1267,7 +1270,7 @@ export async function redoAction(db, { boardId, session }) {
 
     await tx.query(
       `UPDATE user_actions
-       SET state = 'applied', last_event_seq = $2
+       SET state = 'applied', effect_active = TRUE, last_event_seq = $2
        WHERE id = $1`,
       [action.id, nextSeq],
     );
@@ -1341,9 +1344,15 @@ export async function dismissConflict(db, { boardId, actionId, session }) {
       );
     }
 
+    // Only remove from the actor's Undo/Redo stack.
+    // Preserve effect_active as-is: TRUE for Undo-side dismissal (effect stays on board),
+    // FALSE for Redo-side dismissal (action remains undone).
+    const keepEffectActive = action.state === 'applied';
     await tx.query(
-      `UPDATE user_actions SET state = 'invalidated' WHERE id = $1`,
-      [actionId],
+      `UPDATE user_actions
+       SET state = 'invalidated', effect_active = $2
+       WHERE id = $1`,
+      [actionId, keepEffectActive],
     );
 
     const historySummary = await computeHistorySummary(tx, boardId, session.id);
