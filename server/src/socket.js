@@ -26,6 +26,7 @@ import {
   updateObject,
 } from './engine.js';
 import { ZodError } from 'zod';
+import { isConnectionError } from './db.js';
 
 export function createPresenceTracker() {
   // boardId -> Map<socketId, { actorId, nickname, pageId, color, joinedAt }>
@@ -104,14 +105,42 @@ function safeAck(ack, payload) {
   }
 }
 
-function toErrorPayload(err) {
+function toErrorPayload(err, context = {}, db = null) {
   if (err instanceof ZodError) {
     return { ok: false, status: 400, error: formatZodError(err) };
   }
   if (err instanceof AppError) {
     return { ok: false, status: err.status, error: err.message };
   }
-  console.error('Socket error:', err);
+
+  // Structured server log without exposing secrets or session tokens
+  console.error('Socket error:', {
+    event: context.event || 'unknown',
+    boardId: typeof context.boardId === 'string' ? context.boardId : undefined,
+    objectId: typeof context.objectId === 'string' ? context.objectId : undefined,
+    name: err?.name,
+    code: err?.code,
+    detail: err?.detail,
+    hint: err?.hint,
+    constraint: err?.constraint,
+    table: err?.table,
+    column: err?.column,
+    position: err?.position,
+    message: err?.message,
+    pool: typeof db?.getPoolStats === 'function' ? db.getPoolStats() : undefined,
+    stack: err?.stack,
+  });
+
+  if (err?.code === '22P02') {
+    return { ok: false, status: 400, error: 'Invalid input identifier.' };
+  }
+  if (err?.code === '23505') {
+    return { ok: false, status: 409, error: 'Duplicate operation detected. Please try again.' };
+  }
+  if (isConnectionError(err)) {
+    return { ok: false, status: 503, error: 'Temporary database connection error. Please try again.' };
+  }
+
   return { ok: false, status: 500, error: 'Internal server error.' };
 }
 
@@ -145,6 +174,10 @@ export function attachSocket({ httpServer, db, presence }) {
     }
   });
 
+  // Per-board coalescing gate so rapid mutation bursts keep at most 1 background
+  // history refresh in flight per board (no timers, no pool exhaustion).
+  const historySyncState = new Map();
+
   async function notifyAllHistorySummaries(boardId, precomputed = null) {
     const roomName = `board:${boardId}`;
     const sockets = await io.in(roomName).fetchSockets();
@@ -157,7 +190,13 @@ export function attachSocket({ httpServer, db, presence }) {
       if (!cache.has(actorId)) {
         try {
           cache.set(actorId, await getUserHistorySummary(db, boardId, actorId));
-        } catch {
+        } catch (err) {
+          console.error('History summary query failed:', {
+            boardId,
+            code: err?.code,
+            message: err?.message,
+            pool: typeof db?.getPoolStats === 'function' ? db.getPoolStats() : undefined,
+          });
           cache.set(actorId, null);
         }
       }
@@ -169,9 +208,36 @@ export function attachSocket({ httpServer, db, presence }) {
   }
 
   function emitHistorySummariesAsync(boardId, precomputed = null) {
-    notifyAllHistorySummaries(boardId, precomputed).catch((err) => {
-      console.error('Failed to broadcast history summaries:', err);
-    });
+    let state = historySyncState.get(boardId);
+    if (state?.running) {
+      state.dirty = true;
+      return;
+    }
+    state = { running: true, dirty: false };
+    historySyncState.set(boardId, state);
+
+    (async () => {
+      try {
+        let currentPrecomputed = precomputed;
+        while (true) {
+          state.dirty = false;
+          await notifyAllHistorySummaries(boardId, currentPrecomputed);
+          currentPrecomputed = null;
+          if (!state.dirty) break;
+        }
+      } catch (err) {
+        console.error('Failed to broadcast history summaries:', {
+          boardId,
+          message: err?.message,
+          pool: typeof db?.getPoolStats === 'function' ? db.getPoolStats() : undefined,
+        });
+      } finally {
+        state.running = false;
+        if (!state.dirty) {
+          historySyncState.delete(boardId);
+        }
+      }
+    })();
   }
 
   function broadcastPresence(boardId) {
@@ -316,7 +382,7 @@ export function attachSocket({ httpServer, db, presence }) {
         }
         safeAck(ack, { ok: true, ...result });
       } catch (err) {
-        safeAck(ack, toErrorPayload(err));
+        safeAck(ack, toErrorPayload(err, { event: 'object:create', boardId: rawPayload?.boardId, objectId: rawPayload?.objectId }, db));
       }
     });
 
@@ -349,7 +415,7 @@ export function attachSocket({ httpServer, db, presence }) {
         }
         safeAck(ack, { ok: true, ...result });
       } catch (err) {
-        safeAck(ack, toErrorPayload(err));
+        safeAck(ack, toErrorPayload(err, { event: 'object:update', boardId: rawPayload?.boardId, objectId: rawPayload?.objectId }, db));
       }
     });
 
@@ -381,7 +447,7 @@ export function attachSocket({ httpServer, db, presence }) {
         }
         safeAck(ack, { ok: true, ...result });
       } catch (err) {
-        safeAck(ack, toErrorPayload(err));
+        safeAck(ack, toErrorPayload(err, { event: 'object:delete', boardId: rawPayload?.boardId, objectId: rawPayload?.objectId }, db));
       }
     });
 

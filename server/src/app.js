@@ -56,12 +56,27 @@ export function createApp({ db, presence = null }) {
 
   // Public health check for Render / monitoring / curl
   app.get('/api/health', async (_req, res) => {
+    const pool = typeof db.getPoolStats === 'function' ? db.getPoolStats() : undefined;
     try {
       await db.query('SELECT 1');
-      res.json({ status: 'ok', database: 'connected', timestamp: new Date().toISOString() });
+      res.json({
+        status: 'ok',
+        database: 'connected',
+        ...(pool ? { pool } : {}),
+        timestamp: new Date().toISOString(),
+      });
     } catch (err) {
-      console.error('Health check failed:', err.message);
-      res.status(503).json({ status: 'error', database: 'disconnected' });
+      const latestPool = typeof db.getPoolStats === 'function' ? db.getPoolStats() : undefined;
+      console.error('Health check failed:', {
+        code: err?.code,
+        message: err?.message,
+        pool: latestPool,
+      });
+      res.status(503).json({
+        status: 'error',
+        database: 'disconnected',
+        ...(latestPool ? { pool: latestPool } : {}),
+      });
     }
   });
 

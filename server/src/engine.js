@@ -424,7 +424,8 @@ async function computeHistorySummary(tx, boardId, actorId) {
 }
 
 export async function getUserHistorySummary(db, boardId, actorId) {
-  return db.withTransaction((tx) => computeHistorySummary(tx, boardId, actorId));
+  // Read-only summary queries do not need a dedicated BEGIN/COMMIT transaction client.
+  return computeHistorySummary(db, boardId, actorId);
 }
 
 export async function createBoard(db, { title, session }) {
@@ -869,14 +870,14 @@ export async function updateObject(
     );
     const row = preRes.rows[0];
 
-    if (row.existing_action_id) {
+    if (row?.existing_action_id) {
       const existing = await getIdempotentAction(tx, clientOpId, boardId, session.id);
       const historySummary = includeHistorySummary
         ? await computeHistorySummary(tx, boardId, session.id)
         : undefined;
       return { status: 'applied', ...existing, ...(includeHistorySummary ? { historySummary } : {}) };
     }
-    if (!row.id || !row.active_page_id) {
+    if (!row || !row.id || !row.active_page_id) {
       throw new AppError(404, 'Object not found on this board.');
     }
     if (row.deleted) {
@@ -934,6 +935,9 @@ export async function updateObject(
        RETURNING *`,
       [boardId, nextSeq, session.id, objectId, JSON.stringify(nextProps), JSON.stringify(nextFieldSeq)],
     );
+    if (updatedRes.rows.length === 0) {
+      throw new AppError(404, 'Object not found on this board.');
+    }
     const obj = formatObject(updatedRes.rows[0]);
 
     const actionId = crypto.randomUUID();
@@ -1012,14 +1016,14 @@ export async function deleteObject(
     );
     const row = preRes.rows[0];
 
-    if (row.existing_action_id) {
+    if (row?.existing_action_id) {
       const existing = await getIdempotentAction(tx, clientOpId, boardId, session.id);
       const historySummary = includeHistorySummary
         ? await computeHistorySummary(tx, boardId, session.id)
         : undefined;
       return { status: 'applied', ...existing, ...(includeHistorySummary ? { historySummary } : {}) };
     }
-    if (!row.id || !row.active_page_id) {
+    if (!row || !row.id || !row.active_page_id) {
       throw new AppError(404, 'Object not found on this board.');
     }
     if (row.deleted) {
@@ -1052,6 +1056,9 @@ export async function deleteObject(
        RETURNING *`,
       [boardId, nextSeq, session.id, objectId],
     );
+    if (updatedRes.rows.length === 0) {
+      throw new AppError(404, 'Object not found on this board.');
+    }
     const obj = formatObject(updatedRes.rows[0]);
 
     const actionId = crypto.randomUUID();

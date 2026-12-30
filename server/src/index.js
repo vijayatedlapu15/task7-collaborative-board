@@ -1,14 +1,25 @@
 import http from 'node:http';
-import { config } from './config.js';
+import { config, describeDatabaseTarget } from './config.js';
 import { createPgDatabase } from './db.js';
 import { createApp } from './app.js';
 import { attachSocket, createPresenceTracker } from './socket.js';
 
 async function main() {
+  const target = describeDatabaseTarget(config.databaseUrl);
   const db = createPgDatabase({
     connectionString: config.databaseUrl,
     ssl: config.pgSsl,
+    max: config.pgPoolMax,
+    idleTimeoutMillis: config.pgIdleTimeoutMs,
+    connectionTimeoutMillis: config.pgConnectionTimeoutMs,
+    queryTimeoutMillis: config.pgQueryTimeoutMs,
   });
+
+  if (target.isNeon && !target.isPooled) {
+    console.warn(
+      'Database notice: Neon host detected without "-pooler". Prefer Neon pooled connection string for Render production traffic.',
+    );
+  }
 
   await db.initSchema();
 
@@ -20,6 +31,14 @@ async function main() {
   httpServer.listen(config.port, () => {
     console.log(`Task 7 server listening on port ${config.port} (${config.nodeEnv})`);
     console.log(`Allowed client origins: ${config.clientOrigins.join(', ')}`);
+    console.log('Database pool configured:', {
+      max: config.pgPoolMax,
+      idleTimeoutMs: config.pgIdleTimeoutMs,
+      connectionTimeoutMs: config.pgConnectionTimeoutMs,
+      queryTimeoutMs: config.pgQueryTimeoutMs,
+      isNeon: target.isNeon,
+      isPooled: target.isPooled,
+    });
   });
 
   async function shutdown(signal) {

@@ -304,3 +304,183 @@ test('regression: socket mutations minimize critical-path DB round-trips and del
     await rawDb.close();
   }
 });
+
+test('eraser delete flow persists, syncs deleted:true to other tabs, and supports undo', async () => {
+  const srv = await startTestServer();
+  let sockA;
+  let sockB;
+  try {
+    const sessA = await srv.api('/api/sessions', { method: 'POST', body: { nickname: 'Alice' } });
+    const sessB = await srv.api('/api/sessions', { method: 'POST', body: { nickname: 'Bob' } });
+    const createdBoard = await srv.api('/api/boards', {
+      method: 'POST',
+      token: sessA.json.sessionToken,
+      body: { title: 'Erase Flow Board' },
+    });
+    const boardId = createdBoard.json.board.id;
+    const pageId = createdBoard.json.pages[0].id;
+
+    sockA = await srv.connectSocket(sessA.json.sessionToken);
+    sockB = await srv.connectSocket(sessB.json.sessionToken);
+    await emitAck(sockA, 'board:join', { boardId });
+    await emitAck(sockB, 'board:join', { boardId });
+
+    const shapes = [
+      { type: 'rect', title: 'Erase rectangle', props: { x: 10, y: 10, w: 60, h: 40, stroke: '#0f172a', fill: '#dbeafe', strokeWidth: 2 } },
+      { type: 'circle', title: 'Erase circle', props: { x: 120, y: 80, r: 25, stroke: '#0f172a', fill: '#dcfce7', strokeWidth: 2 } },
+      { type: 'text', title: 'Erase text', props: { x: 40, y: 160, text: 'Note', fill: '#0f172a', fontSize: 20 } },
+      { type: 'stroke', title: 'Erase stroke', props: { points: [{ x: 10, y: 10 }, { x: 30, y: 40 }], stroke: '#0f172a', strokeWidth: 2, offsetX: 0, offsetY: 0 } },
+    ];
+
+    for (const shape of shapes) {
+      const objectId = crypto.randomUUID();
+      const bCreateEventP = new Promise((resolve) => sockB.once('board:event', resolve));
+      const cAck = await emitAck(sockA, 'object:create', {
+        boardId,
+        pageId,
+        clientOpId: crypto.randomUUID(),
+        objectId,
+        type: shape.type,
+        props: shape.props,
+      });
+      assert.equal(cAck.ok, true);
+      const bCreateEvent = await bCreateEventP;
+      assert.equal(bCreateEvent.event.eventType, 'create');
+
+      const bDelEventP = new Promise((resolve) => sockB.once('board:event', resolve));
+      const dOpId = crypto.randomUUID();
+      const dAck = await emitAck(sockB, 'object:delete', {
+        boardId,
+        clientOpId: dOpId,
+        objectId,
+        title: shape.title,
+      });
+      assert.equal(dAck.ok, true);
+      assert.equal(dAck.status, 'applied');
+      assert.equal(dAck.object.deleted, true);
+
+      const bDelEvent = await bDelEventP;
+      assert.equal(bDelEvent.event.eventType, 'delete');
+      assert.equal(bDelEvent.object.deleted, true);
+      assert.equal(bDelEvent.clientOpId, dOpId);
+    }
+
+    // Fresh snapshot must have zero remaining objects (never silently restored)
+    const snap = await srv.api(`/api/boards/${boardId}`, { token: sessA.json.sessionToken });
+    assert.equal(snap.json.objects.length, 0);
+
+    // Undo last erase restores the stroke cleanly
+    const undoRes = await emitAck(sockB, 'action:undo', { boardId });
+    assert.equal(undoRes.ok, true);
+    assert.equal(undoRes.object.deleted, false);
+    const snapAfterUndo = await srv.api(`/api/boards/${boardId}`, { token: sessA.json.sessionToken });
+    assert.equal(snapAfterUndo.json.objects.length, 1);
+  } finally {
+    sockA?.disconnect();
+    sockB?.disconnect();
+    await srv.close();
+  }
+});
+
+test('failed object:delete rolls back transaction cleanly and returns meaningful error payload', async () => {
+  const rawDb = await createPgliteDatabase();
+  let failNextDeleteInsert = false;
+  const wrappedDb = {
+    query: (text, params) => rawDb.query(text, params),
+    withTransaction: (fn) =>
+      rawDb.withTransaction((tx) =>
+        fn({
+          query: (text, params) => {
+            if (failNextDeleteInsert && /INSERT INTO user_actions/i.test(text) && /'delete'/.test(text)) {
+              failNextDeleteInsert = false;
+              const err = new Error('Simulated connection drop during delete');
+              err.code = '08006';
+              throw err;
+            }
+            return tx.query(text, params);
+          },
+        }),
+      ),
+    initSchema: () => rawDb.initSchema(),
+    close: () => rawDb.close(),
+  };
+
+  const presence = createPresenceTracker();
+  const app = createApp({ db: wrappedDb, presence });
+  const httpServer = http.createServer(app);
+  const io = attachSocket({ httpServer, db: wrappedDb, presence });
+  await new Promise((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${httpServer.address().port}`;
+
+  let sockA;
+  try {
+    const sess = await (
+      await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ nickname: 'Alice' }),
+      })
+    ).json();
+    const created = await (
+      await fetch(`${baseUrl}/api/boards`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${sess.sessionToken}`,
+        },
+        body: JSON.stringify({ title: 'Rollback Board' }),
+      })
+    ).json();
+    const boardId = created.board.id;
+    const pageId = created.pages[0].id;
+
+    sockA = await new Promise((resolve, reject) => {
+      const s = ioClient(baseUrl, { auth: { token: sess.sessionToken }, transports: ['websocket'], reconnection: false });
+      s.once('connect', () => resolve(s));
+      s.once('connect_error', reject);
+    });
+    await emitAck(sockA, 'board:join', { boardId });
+
+    const objectId = crypto.randomUUID();
+    const cAck = await emitAck(sockA, 'object:create', {
+      boardId,
+      pageId,
+      clientOpId: crypto.randomUUID(),
+      objectId,
+      type: 'rect',
+      props: { x: 20, y: 20, w: 60, h: 40, stroke: '#0f172a', fill: '#dbeafe', strokeWidth: 2 },
+    });
+    assert.equal(cAck.ok, true);
+
+    let unexpectedBroadcast = false;
+    sockA.once('board:event', () => {
+      unexpectedBroadcast = true;
+    });
+
+    failNextDeleteInsert = true;
+    const failedDel = await emitAck(sockA, 'object:delete', {
+      boardId,
+      clientOpId: crypto.randomUUID(),
+      objectId,
+      title: 'Erase rectangle',
+    });
+    assert.equal(failedDel.ok, false);
+    assert.equal(failedDel.status, 503);
+    assert.match(failedDel.error, /database connection error/i);
+    assert.equal(unexpectedBroadcast, false);
+
+    // Transaction must have rolled back: object is still active in DB
+    const snap = await (
+      await fetch(`${baseUrl}/api/boards/${boardId}`, {
+        headers: { authorization: `Bearer ${sess.sessionToken}` },
+      })
+    ).json();
+    assert.equal(snap.objects.length, 1);
+    assert.equal(snap.objects[0].id, objectId);
+  } finally {
+    sockA?.disconnect();
+    io.close();
+    await new Promise((resolve) => httpServer.close(resolve));
+    await rawDb.close();
+  }
+});
