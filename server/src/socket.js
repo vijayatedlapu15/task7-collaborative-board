@@ -302,6 +302,7 @@ export function attachSocket({ httpServer, db, presence }) {
           props: parsed.props,
           title: parsed.title,
           session,
+          includeHistorySummary: false,
         });
 
         if (!result.duplicate && result.event) {
@@ -311,10 +312,7 @@ export function attachSocket({ httpServer, db, presence }) {
             object: result.object,
             clientOpId: parsed.clientOpId,
           });
-          emitHistorySummariesAsync(boardId, {
-            actorId: session.id,
-            historySummary: result.historySummary,
-          });
+          emitHistorySummariesAsync(boardId);
         }
         safeAck(ack, { ok: true, ...result });
       } catch (err) {
@@ -337,6 +335,7 @@ export function attachSocket({ httpServer, db, presence }) {
           patch: parsed.patch,
           title: parsed.title,
           session,
+          includeHistorySummary: false,
         });
 
         if (result.status === 'applied' && !result.duplicate && result.event) {
@@ -346,10 +345,7 @@ export function attachSocket({ httpServer, db, presence }) {
             object: result.object,
             clientOpId: parsed.clientOpId,
           });
-          emitHistorySummariesAsync(boardId, {
-            actorId: session.id,
-            historySummary: result.historySummary,
-          });
+          emitHistorySummariesAsync(boardId);
         }
         safeAck(ack, { ok: true, ...result });
       } catch (err) {
@@ -371,6 +367,7 @@ export function attachSocket({ httpServer, db, presence }) {
           objectId: parsed.objectId,
           title: parsed.title,
           session,
+          includeHistorySummary: false,
         });
 
         if (result.status === 'applied' && !result.duplicate && result.event) {
@@ -380,10 +377,7 @@ export function attachSocket({ httpServer, db, presence }) {
             object: result.object,
             clientOpId: parsed.clientOpId,
           });
-          emitHistorySummariesAsync(boardId, {
-            actorId: session.id,
-            historySummary: result.historySummary,
-          });
+          emitHistorySummariesAsync(boardId);
         }
         safeAck(ack, { ok: true, ...result });
       } catch (err) {

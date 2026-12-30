@@ -174,3 +174,133 @@ test('full REST + Socket.IO real-time collaboration, anti-impersonation, conflic
     await srv.close();
   }
 });
+
+test('regression: socket mutations minimize critical-path DB round-trips and deliver history:state asynchronously', async () => {
+  const rawDb = await createPgliteDatabase();
+  const txQueryCounts = [];
+  const wrappedDb = {
+    query: (text, params) => rawDb.query(text, params),
+    withTransaction: (fn) => {
+      const record = { count: 1 }; // BEGIN
+      txQueryCounts.push(record);
+      return rawDb
+        .withTransaction((tx) =>
+          fn({
+            query: (text, params) => {
+              record.count += 1;
+              return tx.query(text, params);
+            },
+          }),
+        )
+        .then((res) => {
+          record.count += 1; // COMMIT
+          return res;
+        });
+    },
+    initSchema: () => rawDb.initSchema(),
+    close: () => rawDb.close(),
+  };
+
+  const presence = createPresenceTracker();
+  const app = createApp({ db: wrappedDb, presence });
+  const httpServer = http.createServer(app);
+  const io = attachSocket({ httpServer, db: wrappedDb, presence });
+  await new Promise((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${httpServer.address().port}`;
+
+  let sockA;
+  let sockB;
+  try {
+    const createSess = async (nickname) => {
+      const r = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ nickname }),
+      });
+      return r.json();
+    };
+    const sessA = await createSess('Alice');
+    const sessB = await createSess('Bob');
+    const boardRes = await fetch(`${baseUrl}/api/boards`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${sessA.sessionToken}`,
+      },
+      body: JSON.stringify({ title: 'Perf Check' }),
+    });
+    const { board, pages } = await boardRes.json();
+
+    const connect = (token) =>
+      new Promise((resolve, reject) => {
+        const s = ioClient(baseUrl, { auth: { token }, transports: ['websocket'], reconnection: false });
+        s.once('connect', () => resolve(s));
+        s.once('connect_error', reject);
+      });
+    sockA = await connect(sessA.sessionToken);
+    sockB = await connect(sessB.sessionToken);
+    await emitAck(sockA, 'board:join', { boardId: board.id });
+    await emitAck(sockB, 'board:join', { boardId: board.id });
+
+    // Create write tx must complete in <= 7 DB round-trips (down from 17–21) and still emit history:state
+    txQueryCounts.length = 0;
+    const histPromise = new Promise((resolve) => sockA.once('history:state', resolve));
+    const evPromise = new Promise((resolve) => sockB.once('board:event', resolve));
+    const objId = crypto.randomUUID();
+    const ack = await emitAck(sockA, 'object:create', {
+      boardId: board.id,
+      pageId: pages[0].id,
+      clientOpId: crypto.randomUUID(),
+      objectId: objId,
+      type: 'rect',
+      props: { x: 10, y: 20, w: 80, h: 60, stroke: '#000000', fill: '#dbeafe', strokeWidth: 2 },
+    });
+    assert.equal(ack.ok, true);
+    assert.equal(ack.historySummary, undefined, 'Socket write path must not block on historySummary');
+    await evPromise;
+    assert.ok(
+      txQueryCounts[0].count <= 7,
+      `Expected <= 7 DB round-trips in create write tx, got ${txQueryCounts[0].count}`,
+    );
+    const histState = await histPromise;
+    assert.equal(histState.historySummary.canUndo, true);
+    assert.equal(histState.historySummary.nextUndo.title, 'Add rectangle');
+
+    // Update write tx must also complete in <= 7 DB round-trips
+    txQueryCounts.length = 0;
+    const updEvPromise = new Promise((resolve) => sockB.once('board:event', resolve));
+    const updAck = await emitAck(sockA, 'object:update', {
+      boardId: board.id,
+      clientOpId: crypto.randomUUID(),
+      objectId: objId,
+      patch: { x: 200 },
+    });
+    assert.equal(updAck.ok, true);
+    await updEvPromise;
+    assert.ok(
+      txQueryCounts[0].count <= 7,
+      `Expected <= 7 DB round-trips in update write tx, got ${txQueryCounts[0].count}`,
+    );
+
+    // Delete write tx must also complete in <= 7 DB round-trips
+    txQueryCounts.length = 0;
+    const delEvPromise = new Promise((resolve) => sockB.once('board:event', resolve));
+    const delAck = await emitAck(sockA, 'object:delete', {
+      boardId: board.id,
+      clientOpId: crypto.randomUUID(),
+      objectId: objId,
+    });
+    assert.equal(delAck.ok, true);
+    await delEvPromise;
+    assert.ok(
+      txQueryCounts[0].count <= 7,
+      `Expected <= 7 DB round-trips in delete write tx, got ${txQueryCounts[0].count}`,
+    );
+  } finally {
+    sockA?.disconnect();
+    sockB?.disconnect();
+    io.close();
+    await new Promise((resolve) => httpServer.close(resolve));
+    await rawDb.close();
+  }
+});

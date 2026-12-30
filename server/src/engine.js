@@ -358,71 +358,66 @@ async function detectConflict(tx, action, obj, mode) {
 }
 
 async function computeHistorySummary(tx, boardId, actorId) {
-  const undoRes = await tx.query(
-    `SELECT * FROM user_actions
-     WHERE board_id = $1 AND actor_id = $2 AND state = 'applied'
-     ORDER BY stack_pos DESC
-     LIMIT 1`,
-    [boardId, actorId],
-  );
-  const redoRes = await tx.query(
-    `SELECT * FROM user_actions
-     WHERE board_id = $1 AND actor_id = $2 AND state = 'undone'
-     ORDER BY stack_pos ASC
-     LIMIT 1`,
-    [boardId, actorId],
-  );
-
-  const countRes = await tx.query(
+  // Single query replaces 3 separate round-trips for undo top, redo top, and counts.
+  const { rows } = await tx.query(
     `SELECT
-       COUNT(*) FILTER (WHERE state = 'applied') AS undo_count,
-       COUNT(*) FILTER (WHERE state = 'undone') AS redo_count
-     FROM user_actions
-     WHERE board_id = $1 AND actor_id = $2`,
+       (SELECT COUNT(*) FROM user_actions WHERE board_id = $1 AND actor_id = $2 AND state = 'applied') AS undo_count,
+       (SELECT COUNT(*) FROM user_actions WHERE board_id = $1 AND actor_id = $2 AND state = 'undone') AS redo_count,
+       (SELECT id FROM user_actions WHERE board_id = $1 AND actor_id = $2 AND state = 'applied' ORDER BY stack_pos DESC LIMIT 1) AS undo_action_id,
+       (SELECT id FROM user_actions WHERE board_id = $1 AND actor_id = $2 AND state = 'undone' ORDER BY stack_pos ASC LIMIT 1) AS redo_action_id`,
     [boardId, actorId],
   );
+  const meta = rows[0];
+  const candidateIds = [meta.undo_action_id, meta.redo_action_id].filter(Boolean);
 
   let nextUndo = null;
-  if (undoRes.rows.length > 0) {
-    const action = undoRes.rows[0];
-    const objRes = await tx.query(`SELECT * FROM board_objects WHERE id = $1`, [
-      action.target_object_id,
-    ]);
-    const conflict =
-      objRes.rows.length > 0
-        ? await detectConflict(tx, action, objRes.rows[0], 'undo')
-        : { reason: 'Target object no longer exists.', conflictingKeys: [], conflictingActors: [] };
-    nextUndo = {
-      id: action.id,
-      title: action.title,
-      hasConflict: Boolean(conflict),
-      conflictReason: conflict ? conflict.reason : null,
-    };
-  }
-
   let nextRedo = null;
-  if (redoRes.rows.length > 0) {
-    const action = redoRes.rows[0];
-    const objRes = await tx.query(`SELECT * FROM board_objects WHERE id = $1`, [
-      action.target_object_id,
-    ]);
-    const conflict =
-      objRes.rows.length > 0
-        ? await detectConflict(tx, action, objRes.rows[0], 'redo')
+
+  if (candidateIds.length > 0) {
+    const detailsRes = await tx.query(
+      `SELECT ua.*, o.id AS obj_exists, o.type AS obj_type, o.deleted AS obj_deleted, o.deleted_seq AS obj_deleted_seq
+       FROM user_actions ua
+       LEFT JOIN board_objects o ON o.id = ua.target_object_id
+       WHERE ua.id = ANY($1::uuid[])`,
+      [candidateIds],
+    );
+    const byId = new Map(detailsRes.rows.map((r) => [r.id, r]));
+
+    for (const [mode, actionId] of [
+      ['undo', meta.undo_action_id],
+      ['redo', meta.redo_action_id],
+    ]) {
+      if (!actionId) continue;
+      const row = byId.get(actionId);
+      if (!row) continue;
+      const conflict = row.obj_exists
+        ? await detectConflict(
+            tx,
+            row,
+            {
+              type: row.obj_type,
+              deleted: row.obj_deleted,
+              deleted_seq: row.obj_deleted_seq,
+            },
+            mode,
+          )
         : { reason: 'Target object no longer exists.', conflictingKeys: [], conflictingActors: [] };
-    nextRedo = {
-      id: action.id,
-      title: action.title,
-      hasConflict: Boolean(conflict),
-      conflictReason: conflict ? conflict.reason : null,
-    };
+      const summary = {
+        id: row.id,
+        title: row.title,
+        hasConflict: Boolean(conflict),
+        conflictReason: conflict ? conflict.reason : null,
+      };
+      if (mode === 'undo') nextUndo = summary;
+      else nextRedo = summary;
+    }
   }
 
   return {
     canUndo: Boolean(nextUndo),
     canRedo: Boolean(nextRedo),
-    undoCount: Number(countRes.rows[0].undo_count),
-    redoCount: Number(countRes.rows[0].redo_count),
+    undoCount: Number(meta.undo_count),
+    redoCount: Number(meta.redo_count),
     nextUndo,
     nextRedo,
   };
@@ -730,45 +725,71 @@ export async function deletePage(db, { boardId, pageId, session }) {
   });
 }
 
-export async function createObject(db, { boardId, pageId, clientOpId, objectId, type, props, title, session }) {
+export async function createObject(
+  db,
+  { boardId, pageId, clientOpId, objectId, type, props, title, session, includeHistorySummary = true },
+) {
   const cleanProps = parseObjectProps(type, props);
 
   return db.withTransaction(async (tx) => {
     const board = await lockBoard(tx, boardId);
-    const existing = await getIdempotentAction(tx, clientOpId, boardId, session.id);
-    if (existing) {
-      const historySummary = await computeHistorySummary(tx, boardId, session.id);
+    const objId = objectId || crypto.randomUUID();
+
+    // Combine idempotency, page validity, ID collision, and stack_pos into 1 round-trip.
+    const preRes = await tx.query(
+      `SELECT
+         (SELECT id FROM user_actions WHERE client_op_id = $1) AS existing_action_id,
+         (SELECT id FROM board_pages WHERE id = $2 AND board_id = $3 AND deleted = FALSE) AS valid_page_id,
+         (SELECT id FROM board_objects WHERE id = $4) AS existing_object_id,
+         (SELECT COALESCE(MAX(stack_pos), 0) FROM user_actions WHERE board_id = $3 AND actor_id = $5) AS max_stack_pos`,
+      [clientOpId, pageId, boardId, objId, session.id],
+    );
+    const pre = preRes.rows[0];
+
+    if (pre.existing_action_id) {
+      const existing = await getIdempotentAction(tx, clientOpId, boardId, session.id);
+      const historySummary = includeHistorySummary
+        ? await computeHistorySummary(tx, boardId, session.id)
+        : undefined;
       return { status: 'applied', ...existing, historySummary };
     }
-
-    const pageRes = await tx.query(
-      `SELECT id FROM board_pages WHERE id = $1 AND board_id = $2 AND deleted = FALSE`,
-      [pageId, boardId],
-    );
-    if (pageRes.rows.length === 0) {
+    if (!pre.valid_page_id) {
       throw new AppError(404, 'Page not found on this board.');
     }
-
-    const objId = objectId || crypto.randomUUID();
-    const collision = await tx.query(`SELECT id FROM board_objects WHERE id = $1`, [objId]);
-    if (collision.rows.length > 0) {
+    if (pre.existing_object_id) {
       throw new AppError(409, 'Object ID already exists.');
     }
 
-    const nextSeq = await bumpBoardSeq(tx, boardId, board.currentSeq);
-    await invalidateRedoStack(tx, boardId, session.id);
-    const stackPos = await nextStackPos(tx, boardId, session.id);
-
+    const nextSeq = board.currentSeq + 1;
+    const stackPos = Number(pre.max_stack_pos) + 1;
     const fieldSeq = {};
     for (const key of Object.keys(cleanProps)) {
       fieldSeq[key] = nextSeq;
     }
 
+    // Atomic CTE combines board sequence bump, redo invalidation, and object insert into 1 round-trip.
     const objRes = await tx.query(
-      `INSERT INTO board_objects (id, board_id, page_id, type, props, field_seq, deleted, deleted_seq, created_by, created_seq, version)
-       VALUES ($1, $2, $3, $4, $5, $6, FALSE, NULL, $7, $8, 1)
+      `WITH
+         seq_bump AS (
+           UPDATE boards SET current_seq = $2, updated_at = NOW() WHERE id = $1
+         ),
+         redo_inv AS (
+           UPDATE user_actions SET state = 'invalidated'
+           WHERE board_id = $1 AND actor_id = $3 AND state = 'undone'
+         )
+       INSERT INTO board_objects (id, board_id, page_id, type, props, field_seq, deleted, deleted_seq, created_by, created_seq, version)
+       VALUES ($4, $1, $5, $6, $7, $8, FALSE, NULL, $3, $2, 1)
        RETURNING *`,
-      [objId, boardId, pageId, type, JSON.stringify(cleanProps), JSON.stringify(fieldSeq), session.id, nextSeq],
+      [
+        boardId,
+        nextSeq,
+        session.id,
+        objId,
+        pageId,
+        type,
+        JSON.stringify(cleanProps),
+        JSON.stringify(fieldSeq),
+      ],
     );
     const obj = formatObject(objRes.rows[0]);
 
@@ -811,7 +832,9 @@ export async function createObject(db, { boardId, pageId, clientOpId, objectId, 
       ],
     );
 
-    const historySummary = await computeHistorySummary(tx, boardId, session.id);
+    const historySummary = includeHistorySummary
+      ? await computeHistorySummary(tx, boardId, session.id)
+      : undefined;
 
     return {
       status: 'applied',
@@ -819,31 +842,43 @@ export async function createObject(db, { boardId, pageId, clientOpId, objectId, 
       actionId,
       object: obj,
       event: formatEvent(evRes.rows[0]),
-      historySummary,
+      ...(includeHistorySummary ? { historySummary } : {}),
     };
   });
 }
 
-export async function updateObject(db, { boardId, clientOpId, objectId, patch, title, session }) {
+export async function updateObject(
+  db,
+  { boardId, clientOpId, objectId, patch, title, session, includeHistorySummary = true },
+) {
   return db.withTransaction(async (tx) => {
     const board = await lockBoard(tx, boardId);
-    const existing = await getIdempotentAction(tx, clientOpId, boardId, session.id);
-    if (existing) {
-      const historySummary = await computeHistorySummary(tx, boardId, session.id);
-      return { status: 'applied', ...existing, historySummary };
-    }
 
-    const objRes = await tx.query(
-      `SELECT o.*
-       FROM board_objects o
-       JOIN board_pages p ON p.id = o.page_id
-       WHERE o.id = $1 AND o.board_id = $2 AND p.deleted = FALSE`,
-      [objectId, boardId],
+    // Combine idempotency, stack_pos, and target object fetch into 1 round-trip.
+    const preRes = await tx.query(
+      `SELECT
+         (SELECT id FROM user_actions WHERE client_op_id = $1) AS existing_action_id,
+         (SELECT COALESCE(MAX(stack_pos), 0) FROM user_actions WHERE board_id = $2 AND actor_id = $3) AS max_stack_pos,
+         p.id AS active_page_id,
+         o.id, o.board_id, o.page_id, o.type, o.props, o.field_seq, o.deleted, o.deleted_seq,
+         o.created_by, o.created_seq, o.version, o.updated_at
+       FROM (SELECT 1) AS dummy
+       LEFT JOIN board_objects o ON o.id = $4 AND o.board_id = $2
+       LEFT JOIN board_pages p ON p.id = o.page_id AND p.deleted = FALSE`,
+      [clientOpId, boardId, session.id, objectId],
     );
-    if (objRes.rows.length === 0) {
+    const row = preRes.rows[0];
+
+    if (row.existing_action_id) {
+      const existing = await getIdempotentAction(tx, clientOpId, boardId, session.id);
+      const historySummary = includeHistorySummary
+        ? await computeHistorySummary(tx, boardId, session.id)
+        : undefined;
+      return { status: 'applied', ...existing, ...(includeHistorySummary ? { historySummary } : {}) };
+    }
+    if (!row.id || !row.active_page_id) {
       throw new AppError(404, 'Object not found on this board.');
     }
-    const row = objRes.rows[0];
     if (row.deleted) {
       throw new AppError(409, 'Object was deleted and cannot be edited.');
     }
@@ -863,18 +898,19 @@ export async function updateObject(db, { boardId, clientOpId, objectId, patch, t
     }
 
     if (changedKeys.length === 0) {
-      const historySummary = await computeHistorySummary(tx, boardId, session.id);
+      const historySummary = includeHistorySummary
+        ? await computeHistorySummary(tx, boardId, session.id)
+        : undefined;
       return {
         status: 'noop',
         object: formatObject(row),
         event: null,
-        historySummary,
+        ...(includeHistorySummary ? { historySummary } : {}),
       };
     }
 
-    const nextSeq = await bumpBoardSeq(tx, boardId, board.currentSeq);
-    await invalidateRedoStack(tx, boardId, session.id);
-    const stackPos = await nextStackPos(tx, boardId, session.id);
+    const nextSeq = board.currentSeq + 1;
+    const stackPos = Number(row.max_stack_pos) + 1;
 
     const nextProps = { ...row.props, ...afterProps };
     const nextFieldSeq = { ...row.field_seq };
@@ -882,12 +918,21 @@ export async function updateObject(db, { boardId, clientOpId, objectId, patch, t
       nextFieldSeq[key] = nextSeq;
     }
 
+    // Atomic CTE combines board sequence bump, redo invalidation, and object update into 1 round-trip.
     const updatedRes = await tx.query(
-      `UPDATE board_objects
-       SET props = $2, field_seq = $3, version = version + 1, updated_at = NOW()
-       WHERE id = $1
+      `WITH
+         seq_bump AS (
+           UPDATE boards SET current_seq = $2, updated_at = NOW() WHERE id = $1
+         ),
+         redo_inv AS (
+           UPDATE user_actions SET state = 'invalidated'
+           WHERE board_id = $1 AND actor_id = $3 AND state = 'undone'
+         )
+       UPDATE board_objects
+       SET props = $5, field_seq = $6, version = version + 1, updated_at = NOW()
+       WHERE id = $4
        RETURNING *`,
-      [objectId, JSON.stringify(nextProps), JSON.stringify(nextFieldSeq)],
+      [boardId, nextSeq, session.id, objectId, JSON.stringify(nextProps), JSON.stringify(nextFieldSeq)],
     );
     const obj = formatObject(updatedRes.rows[0]);
 
@@ -931,7 +976,9 @@ export async function updateObject(db, { boardId, clientOpId, objectId, patch, t
       ],
     );
 
-    const historySummary = await computeHistorySummary(tx, boardId, session.id);
+    const historySummary = includeHistorySummary
+      ? await computeHistorySummary(tx, boardId, session.id)
+      : undefined;
 
     return {
       status: 'applied',
@@ -939,51 +986,71 @@ export async function updateObject(db, { boardId, clientOpId, objectId, patch, t
       actionId,
       object: obj,
       event: formatEvent(evRes.rows[0]),
-      historySummary,
+      ...(includeHistorySummary ? { historySummary } : {}),
     };
   });
 }
 
-export async function deleteObject(db, { boardId, clientOpId, objectId, title, session }) {
+export async function deleteObject(
+  db,
+  { boardId, clientOpId, objectId, title, session, includeHistorySummary = true },
+) {
   return db.withTransaction(async (tx) => {
     const board = await lockBoard(tx, boardId);
-    const existing = await getIdempotentAction(tx, clientOpId, boardId, session.id);
-    if (existing) {
-      const historySummary = await computeHistorySummary(tx, boardId, session.id);
-      return { status: 'applied', ...existing, historySummary };
-    }
 
-    const objRes = await tx.query(
-      `SELECT o.*
-       FROM board_objects o
-       JOIN board_pages p ON p.id = o.page_id
-       WHERE o.id = $1 AND o.board_id = $2 AND p.deleted = FALSE`,
-      [objectId, boardId],
+    const preRes = await tx.query(
+      `SELECT
+         (SELECT id FROM user_actions WHERE client_op_id = $1) AS existing_action_id,
+         (SELECT COALESCE(MAX(stack_pos), 0) FROM user_actions WHERE board_id = $2 AND actor_id = $3) AS max_stack_pos,
+         p.id AS active_page_id,
+         o.id, o.board_id, o.page_id, o.type, o.props, o.field_seq, o.deleted, o.deleted_seq,
+         o.created_by, o.created_seq, o.version, o.updated_at
+       FROM (SELECT 1) AS dummy
+       LEFT JOIN board_objects o ON o.id = $4 AND o.board_id = $2
+       LEFT JOIN board_pages p ON p.id = o.page_id AND p.deleted = FALSE`,
+      [clientOpId, boardId, session.id, objectId],
     );
-    if (objRes.rows.length === 0) {
+    const row = preRes.rows[0];
+
+    if (row.existing_action_id) {
+      const existing = await getIdempotentAction(tx, clientOpId, boardId, session.id);
+      const historySummary = includeHistorySummary
+        ? await computeHistorySummary(tx, boardId, session.id)
+        : undefined;
+      return { status: 'applied', ...existing, ...(includeHistorySummary ? { historySummary } : {}) };
+    }
+    if (!row.id || !row.active_page_id) {
       throw new AppError(404, 'Object not found on this board.');
     }
-    const row = objRes.rows[0];
     if (row.deleted) {
-      const historySummary = await computeHistorySummary(tx, boardId, session.id);
+      const historySummary = includeHistorySummary
+        ? await computeHistorySummary(tx, boardId, session.id)
+        : undefined;
       return {
         status: 'noop',
         object: formatObject(row),
         event: null,
-        historySummary,
+        ...(includeHistorySummary ? { historySummary } : {}),
       };
     }
 
-    const nextSeq = await bumpBoardSeq(tx, boardId, board.currentSeq);
-    await invalidateRedoStack(tx, boardId, session.id);
-    const stackPos = await nextStackPos(tx, boardId, session.id);
+    const nextSeq = board.currentSeq + 1;
+    const stackPos = Number(row.max_stack_pos) + 1;
 
     const updatedRes = await tx.query(
-      `UPDATE board_objects
+      `WITH
+         seq_bump AS (
+           UPDATE boards SET current_seq = $2, updated_at = NOW() WHERE id = $1
+         ),
+         redo_inv AS (
+           UPDATE user_actions SET state = 'invalidated'
+           WHERE board_id = $1 AND actor_id = $3 AND state = 'undone'
+         )
+       UPDATE board_objects
        SET deleted = TRUE, deleted_seq = $2, version = version + 1, updated_at = NOW()
-       WHERE id = $1
+       WHERE id = $4
        RETURNING *`,
-      [objectId, nextSeq],
+      [boardId, nextSeq, session.id, objectId],
     );
     const obj = formatObject(updatedRes.rows[0]);
 
@@ -1026,7 +1093,9 @@ export async function deleteObject(db, { boardId, clientOpId, objectId, title, s
       ],
     );
 
-    const historySummary = await computeHistorySummary(tx, boardId, session.id);
+    const historySummary = includeHistorySummary
+      ? await computeHistorySummary(tx, boardId, session.id)
+      : undefined;
 
     return {
       status: 'applied',
@@ -1034,7 +1103,7 @@ export async function deleteObject(db, { boardId, clientOpId, objectId, title, s
       actionId,
       object: obj,
       event: formatEvent(evRes.rows[0]),
-      historySummary,
+      ...(includeHistorySummary ? { historySummary } : {}),
     };
   });
 }

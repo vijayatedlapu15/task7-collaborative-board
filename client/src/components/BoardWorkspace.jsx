@@ -265,11 +265,8 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
         setRemotePreviews((prev) => {
           let changed = false;
           const next = new Map(prev);
-          for (const [actorKey, rp] of next.entries()) {
-            if (rp.object?.id === object.id || (event?.actorId && actorKey === event.actorId)) {
-              next.delete(actorKey);
-              changed = true;
-            }
+          if (next.delete(object.id)) {
+            changed = true;
           }
           return changed ? next : prev;
         });
@@ -320,25 +317,43 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
         return next;
       });
       setRemotePreviews((prev) => {
+        let changed = false;
         const next = new Map(prev);
-        next.delete(actorId);
-        return next;
+        for (const [previewId, rp] of next.entries()) {
+          if (rp.actorId === actorId) {
+            next.delete(previewId);
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
       });
     });
 
     socket.on('object:preview', (payload) => {
+      const previewId = payload?.object?.id;
+      if (!previewId) return;
       setRemotePreviews((prev) => {
         const next = new Map(prev);
-        next.set(payload.actorId, payload);
+        next.set(previewId, payload);
         return next;
       });
     });
 
-    socket.on('object:preview:clear', ({ actorId }) => {
+    socket.on('object:preview:clear', ({ actorId, previewId }) => {
       setRemotePreviews((prev) => {
+        let changed = false;
         const next = new Map(prev);
-        next.delete(actorId);
-        return next;
+        if (previewId) {
+          changed = next.delete(previewId);
+        } else {
+          for (const [id, rp] of next.entries()) {
+            if (rp.actorId === actorId) {
+              next.delete(id);
+              changed = true;
+            }
+          }
+        }
+        return changed ? next : prev;
       });
     });
 
@@ -532,8 +547,8 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
           setHistorySummary(ack.historySummary);
         }
       } else {
-        if (finalPreview) {
-          socketRef.current?.emit('object:preview:clear', {});
+        if (finalPreview?.id) {
+          socketRef.current?.emit('object:preview:clear', { previewId: finalPreview.id });
         }
         showToast(ack.error || errorMessage || 'Action failed.');
       }
@@ -600,7 +615,13 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
           clientOpId,
           kind: 'update',
           objectId: sel.id,
+          pageId: sel.pageId,
           patch: validPatch,
+        },
+        finalPreview: {
+          id: sel.id,
+          type: sel.type,
+          props: { ...sel.props, ...validPatch },
         },
         errorMessage: 'Could not update style.',
       });
@@ -691,8 +712,8 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
     });
   }
 
-  function clearRemotePreview() {
-    socketRef.current?.emit('object:preview:clear', {});
+  function clearRemotePreview(previewId = null) {
+    socketRef.current?.emit('object:preview:clear', { previewId });
   }
 
   async function commitTextDraft() {
@@ -1023,7 +1044,7 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
 
     if (inter.mode === 'draw-rect') {
       if (!previewSnapshot || previewSnapshot.props.w < 6 || previewSnapshot.props.h < 6) {
-        clearRemotePreview();
+        clearRemotePreview(inter.tempId);
         return;
       }
       const pageId = activePageIdRef.current;
@@ -1053,7 +1074,7 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
 
     if (inter.mode === 'draw-circle') {
       if (!previewSnapshot || previewSnapshot.props.r < 5) {
-        clearRemotePreview();
+        clearRemotePreview(inter.tempId);
         return;
       }
       const pageId = activePageIdRef.current;
@@ -1084,7 +1105,7 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
     if (inter.mode === 'draw-stroke') {
       const simplified = simplifyStrokePoints(inter.points, 2, 1200);
       if (simplified.length < 2) {
-        clearRemotePreview();
+        clearRemotePreview(inter.tempId);
         return;
       }
       const pageId = activePageIdRef.current;
