@@ -115,18 +115,20 @@ test('full REST + Socket.IO real-time collaboration, anti-impersonation, conflic
     assert.equal(joinB.ok, true);
     assert.equal(joinB.participants.length, 2);
 
-    // A creates rect -> B receives real-time event immediately
+    // A creates rect -> B receives real-time event immediately (with clientOpId echoed for optimistic reconciliation)
+    const createOpId = crypto.randomUUID();
     const bReceived = new Promise((resolve) => sockB.once('board:event', resolve));
     const createRes = await emitAck(sockA, 'object:create', {
       boardId,
       pageId,
-      clientOpId: crypto.randomUUID(),
+      clientOpId: createOpId,
       type: 'rect',
       props: { x: 40, y: 50, w: 120, h: 80, stroke: '#111827', fill: '#dbeafe', strokeWidth: 2 },
     });
     assert.equal(createRes.ok, true);
     const liveEvent = await bReceived;
     assert.equal(liveEvent.object.id, createRes.object.id);
+    assert.equal(liveEvent.clientOpId, createOpId);
 
     // B moves A's rect -> A receives update
     const aReceived = new Promise((resolve) => sockA.once('board:event', resolve));

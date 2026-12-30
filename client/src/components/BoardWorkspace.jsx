@@ -38,6 +38,12 @@ import {
 } from '../canvasMath.js';
 import { MiniPreview } from './MiniPreview.jsx';
 import { HistoryDrawer } from './HistoryDrawer.jsx';
+import {
+  addPendingOp,
+  mergeObjectsWithPending,
+  reconcilePendingAfterSnapshot,
+  removePendingOp,
+} from '../optimistic.js';
 
 const STROKE_SWATCHES = ['#0f172a', '#2563eb', '#dc2626', '#059669', '#d97706', '#7c3aed'];
 const FILL_SWATCHES = ['transparent', '#ffffff', '#dbeafe', '#fee2e2', '#dcfce7', '#fef3c7', '#ede9fe'];
@@ -47,7 +53,8 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
   const [board, setBoard] = useState(null);
   const [pages, setPages] = useState([]);
   const [activePageId, setActivePageId] = useState(null);
-  const [objectsById, setObjectsById] = useState(() => new Map());
+  const [serverObjectsById, setServerObjectsById] = useState(() => new Map());
+  const [pendingOps, setPendingOps] = useState([]);
   const [participants, setParticipants] = useState([]);
   const [historySummary, setHistorySummary] = useState(null);
   const [connStatus, setConnStatus] = useState('connecting'); // connecting | online | offline
@@ -75,6 +82,11 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
   const [localPreview, setLocalPreview] = useState(null);
   const [canvasSize, setCanvasSize] = useState({ width: 800, height: 600 });
 
+  const objectsById = useMemo(
+    () => mergeObjectsWithPending(serverObjectsById, pendingOps),
+    [serverObjectsById, pendingOps],
+  );
+
   const stageRef = useRef(null);
   const canvasRef = useRef(null);
   const socketRef = useRef(null);
@@ -82,6 +94,7 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
   const activePageIdRef = useRef(null);
   const interactionRef = useRef(null);
   const objectsByIdRef = useRef(objectsById);
+  const localPreviewRef = useRef(null);
   const cameraRef = useRef(camera);
   const toolRef = useRef(tool);
   const strokeColorRef = useRef(strokeColor);
@@ -113,7 +126,7 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
 
   const applyServerObject = useCallback((obj) => {
     if (!obj) return;
-    setObjectsById((prev) => {
+    setServerObjectsById((prev) => {
       const next = new Map(prev);
       if (obj.deleted) {
         next.delete(obj.id);
@@ -122,6 +135,11 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
       }
       return next;
     });
+  }, []);
+
+  const updateLocalPreview = useCallback((preview) => {
+    localPreviewRef.current = preview;
+    setLocalPreview(preview);
   }, []);
 
   const loadHistory = useCallback(async () => {
@@ -198,7 +216,8 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
           for (const obj of snapshot.objects) {
             if (!obj.deleted) map.set(obj.id, obj);
           }
-          setObjectsById(map);
+          setServerObjectsById(map);
+          setPendingOps((prev) => reconcilePendingAfterSnapshot(prev, snapshot.objects));
           lastSeqRef.current = snapshot.board.currentSeq;
           setHistorySummary(snapshot.historySummary);
           setParticipants(liveParticipants || []);
@@ -233,7 +252,7 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
       }
     });
 
-    socket.on('board:event', ({ boardId: evBoardId, event, object }) => {
+    socket.on('board:event', ({ boardId: evBoardId, event, object, clientOpId }) => {
       if (evBoardId !== boardId) return;
       if (event?.seq) {
         lastSeqRef.current = Math.max(lastSeqRef.current, event.seq);
@@ -243,6 +262,20 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
         if (object.deleted && selectedIdRef.current === object.id) {
           setSelectedId(null);
         }
+        setRemotePreviews((prev) => {
+          let changed = false;
+          const next = new Map(prev);
+          for (const [actorKey, rp] of next.entries()) {
+            if (rp.object?.id === object.id || (event?.actorId && actorKey === event.actorId)) {
+              next.delete(actorKey);
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+      }
+      if (clientOpId) {
+        setPendingOps((prev) => removePendingOp(prev, clientOpId));
       }
       if (historyOpenRef.current && event) {
         setHistoryEvents((prev) => [event, ...prev.filter((e) => e.seq !== event.seq)].slice(0, 120));
@@ -477,24 +510,71 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
     }
   }, [conflictBanner, emitWithAck, boardId, showToast]);
 
+  const submitOptimisticMutation = useCallback(
+    async ({ eventName, payload, pendingOp, finalPreview = null, errorMessage }) => {
+      setPendingOps((prev) => addPendingOp(prev, pendingOp));
+      if (finalPreview) {
+        socketRef.current?.emit('object:preview', {
+          boardId,
+          pageId: pendingOp.pageId || activePageIdRef.current,
+          object: finalPreview,
+        });
+      }
+
+      const ack = await emitWithAck(eventName, payload);
+      setPendingOps((prev) => removePendingOp(prev, pendingOp.clientOpId));
+
+      if (ack.ok) {
+        if (ack.object) {
+          applyServerObject(ack.object);
+        }
+        if (ack.historySummary) {
+          setHistorySummary(ack.historySummary);
+        }
+      } else {
+        if (finalPreview) {
+          socketRef.current?.emit('object:preview:clear', {});
+        }
+        showToast(ack.error || errorMessage || 'Action failed.');
+      }
+      return ack;
+    },
+    [boardId, emitWithAck, applyServerObject, showToast],
+  );
+
   const handleDeleteSelected = useCallback(async () => {
     if (!selectedId) return;
-    const ack = await emitWithAck('object:delete', {
-      boardId,
-      clientOpId: generateUuid(),
-      objectId: selectedId,
-    });
-    if (ack.ok) {
-      setSelectedId(null);
-    } else {
-      showToast(ack.error || 'Could not delete object.');
+    const sel = objectsByIdRef.current.get(selectedId);
+    if (sel?.isOptimistic) {
+      showToast('Saving shape — try again in a moment.');
+      return;
     }
-  }, [selectedId, emitWithAck, boardId, showToast]);
+    const clientOpId = generateUuid();
+    setSelectedId(null);
+    await submitOptimisticMutation({
+      eventName: 'object:delete',
+      payload: {
+        boardId,
+        clientOpId,
+        objectId: selectedId,
+      },
+      pendingOp: {
+        clientOpId,
+        kind: 'delete',
+        objectId: selectedId,
+      },
+      errorMessage: 'Could not delete object.',
+    });
+  }, [selectedId, submitOptimisticMutation, boardId, showToast]);
 
   const applyStyleToSelected = useCallback(
     async (patch) => {
       const sel = selectedIdRef.current ? objectsByIdRef.current.get(selectedIdRef.current) : null;
       if (!sel) return;
+      if (sel.isOptimistic) {
+        showToast('Saving shape — try again in a moment.');
+        return;
+      }
       const validPatch = {};
       if (sel.type === 'text') {
         if (patch.stroke) validPatch.fill = patch.stroke;
@@ -507,15 +587,25 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
         if (patch.strokeWidth) validPatch.strokeWidth = patch.strokeWidth;
       }
       if (Object.keys(validPatch).length === 0) return;
-      const ack = await emitWithAck('object:update', {
-        boardId,
-        clientOpId: generateUuid(),
-        objectId: sel.id,
-        patch: validPatch,
+      const clientOpId = generateUuid();
+      await submitOptimisticMutation({
+        eventName: 'object:update',
+        payload: {
+          boardId,
+          clientOpId,
+          objectId: sel.id,
+          patch: validPatch,
+        },
+        pendingOp: {
+          clientOpId,
+          kind: 'update',
+          objectId: sel.id,
+          patch: validPatch,
+        },
+        errorMessage: 'Could not update style.',
       });
-      if (!ack.ok) showToast(ack.error || 'Could not update style.');
     },
-    [emitWithAck, boardId, showToast],
+    [submitOptimisticMutation, boardId, showToast],
   );
 
   // Keyboard shortcuts
@@ -611,20 +701,36 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
     setTextDraft(null);
     const trimmed = draft.value.trim();
     if (!trimmed) return;
-    const ack = await emitWithAck('object:create', {
-      boardId,
-      pageId: activePageIdRef.current,
-      clientOpId: generateUuid(),
-      type: 'text',
-      props: {
-        x: Math.round(draft.wx),
-        y: Math.round(draft.wy),
-        text: trimmed,
-        fill: strokeColorRef.current,
-        fontSize: 22,
+    const pageId = activePageIdRef.current;
+    const objectId = generateUuid();
+    const clientOpId = generateUuid();
+    const props = {
+      x: Math.round(draft.wx),
+      y: Math.round(draft.wy),
+      text: trimmed,
+      fill: strokeColorRef.current,
+      fontSize: 22,
+    };
+    await submitOptimisticMutation({
+      eventName: 'object:create',
+      payload: {
+        boardId,
+        pageId,
+        clientOpId,
+        objectId,
+        type: 'text',
+        props,
       },
+      pendingOp: {
+        clientOpId,
+        kind: 'create',
+        objectId,
+        pageId,
+        object: { id: objectId, type: 'text', props },
+      },
+      finalPreview: { id: objectId, type: 'text', props },
+      errorMessage: 'Could not add text.',
     });
-    if (!ack.ok) showToast(ack.error || 'Could not add text.');
   }
 
   function handlePointerDown(e) {
@@ -655,13 +761,23 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
     if (activeTool === 'eraser') {
       interactionRef.current = { mode: 'erase', erasedIds: new Set() };
       const target = findTopObjectAt(pageObjects, wx, wy, 10 / cameraRef.current.zoom);
-      if (target) {
+      if (target && !target.isOptimistic) {
         interactionRef.current.erasedIds.add(target.id);
-        emitWithAck('object:delete', {
-          boardId,
-          clientOpId: generateUuid(),
-          objectId: target.id,
-          title: `Erase ${target.type === 'rect' ? 'rectangle' : target.type}`,
+        const clientOpId = generateUuid();
+        submitOptimisticMutation({
+          eventName: 'object:delete',
+          payload: {
+            boardId,
+            clientOpId,
+            objectId: target.id,
+            title: `Erase ${target.type === 'rect' ? 'rectangle' : target.type}`,
+          },
+          pendingOp: {
+            clientOpId,
+            kind: 'delete',
+            objectId: target.id,
+          },
+          errorMessage: 'Could not erase shape.',
         });
       }
       return;
@@ -671,7 +787,7 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
       const currentSelected = selectedIdRef.current
         ? objectsByIdRef.current.get(selectedIdRef.current)
         : null;
-      if (currentSelected && currentSelected.pageId === activePageId) {
+      if (currentSelected && currentSelected.pageId === activePageId && !currentSelected.isOptimistic) {
         const handle = getResizeHandleAt(
           currentSelected,
           wx,
@@ -694,6 +810,11 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
       const hit = findTopObjectAt(pageObjects, wx, wy, 10 / cameraRef.current.zoom);
       if (hit) {
         setSelectedId(hit.id);
+        if (hit.isOptimistic) {
+          interactionRef.current = null;
+          showToast('Saving shape…');
+          return;
+        }
         interactionRef.current = {
           mode: 'move',
           object: hit,
@@ -761,13 +882,23 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
 
     if (inter.mode === 'erase') {
       const target = findTopObjectAt(pageObjects, wx, wy, 10 / cameraRef.current.zoom);
-      if (target && !inter.erasedIds.has(target.id)) {
+      if (target && !target.isOptimistic && !inter.erasedIds.has(target.id)) {
         inter.erasedIds.add(target.id);
-        emitWithAck('object:delete', {
-          boardId,
-          clientOpId: generateUuid(),
-          objectId: target.id,
-          title: `Erase ${target.type === 'rect' ? 'rectangle' : target.type}`,
+        const clientOpId = generateUuid();
+        submitOptimisticMutation({
+          eventName: 'object:delete',
+          payload: {
+            boardId,
+            clientOpId,
+            objectId: target.id,
+            title: `Erase ${target.type === 'rect' ? 'rectangle' : target.type}`,
+          },
+          pendingOp: {
+            clientOpId,
+            kind: 'delete',
+            objectId: target.id,
+          },
+          errorMessage: 'Could not erase shape.',
         });
       }
       return;
@@ -791,7 +922,7 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
           strokeWidth: strokeWidthRef.current,
         },
       };
-      setLocalPreview(preview);
+      updateLocalPreview(preview);
       emitPreviewThrottled(preview);
       return;
     }
@@ -810,7 +941,7 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
           strokeWidth: strokeWidthRef.current,
         },
       };
-      setLocalPreview(preview);
+      updateLocalPreview(preview);
       emitPreviewThrottled(preview);
       return;
     }
@@ -828,7 +959,7 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
           offsetY: 0,
         },
       };
-      setLocalPreview(preview);
+      updateLocalPreview(preview);
       emitPreviewThrottled(preview);
       return;
     }
@@ -848,7 +979,7 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
       }
       const preview = { ...inter.object, props: nextProps };
       inter.lastProps = nextProps;
-      setLocalPreview(preview);
+      updateLocalPreview(preview);
       emitPreviewThrottled({ id: preview.id, type: preview.type, props: preview.props });
       return;
     }
@@ -877,7 +1008,7 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
       }
       const preview = { ...inter.object, props: nextProps };
       inter.lastProps = nextProps;
-      setLocalPreview(preview);
+      updateLocalPreview(preview);
       emitPreviewThrottled({ id: preview.id, type: preview.type, props: preview.props });
     }
   }
@@ -887,56 +1018,104 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
     interactionRef.current = null;
     if (!inter) return;
 
-    const previewSnapshot = localPreview;
-    setLocalPreview(null);
-    clearRemotePreview();
+    const previewSnapshot = localPreviewRef.current;
+    updateLocalPreview(null);
 
     if (inter.mode === 'draw-rect') {
-      if (!previewSnapshot || previewSnapshot.props.w < 6 || previewSnapshot.props.h < 6) return;
-      const ack = await emitWithAck('object:create', {
-        boardId,
-        pageId: activePageIdRef.current,
-        clientOpId: generateUuid(),
-        objectId: inter.tempId,
-        type: 'rect',
-        props: previewSnapshot.props,
+      if (!previewSnapshot || previewSnapshot.props.w < 6 || previewSnapshot.props.h < 6) {
+        clearRemotePreview();
+        return;
+      }
+      const pageId = activePageIdRef.current;
+      const clientOpId = generateUuid();
+      await submitOptimisticMutation({
+        eventName: 'object:create',
+        payload: {
+          boardId,
+          pageId,
+          clientOpId,
+          objectId: inter.tempId,
+          type: 'rect',
+          props: previewSnapshot.props,
+        },
+        pendingOp: {
+          clientOpId,
+          kind: 'create',
+          objectId: inter.tempId,
+          pageId,
+          object: { id: inter.tempId, type: 'rect', props: previewSnapshot.props },
+        },
+        finalPreview: { id: inter.tempId, type: 'rect', props: previewSnapshot.props },
+        errorMessage: 'Could not add rectangle.',
       });
-      if (!ack.ok) showToast(ack.error || 'Could not add rectangle.');
       return;
     }
 
     if (inter.mode === 'draw-circle') {
-      if (!previewSnapshot || previewSnapshot.props.r < 5) return;
-      const ack = await emitWithAck('object:create', {
-        boardId,
-        pageId: activePageIdRef.current,
-        clientOpId: generateUuid(),
-        objectId: inter.tempId,
-        type: 'circle',
-        props: previewSnapshot.props,
+      if (!previewSnapshot || previewSnapshot.props.r < 5) {
+        clearRemotePreview();
+        return;
+      }
+      const pageId = activePageIdRef.current;
+      const clientOpId = generateUuid();
+      await submitOptimisticMutation({
+        eventName: 'object:create',
+        payload: {
+          boardId,
+          pageId,
+          clientOpId,
+          objectId: inter.tempId,
+          type: 'circle',
+          props: previewSnapshot.props,
+        },
+        pendingOp: {
+          clientOpId,
+          kind: 'create',
+          objectId: inter.tempId,
+          pageId,
+          object: { id: inter.tempId, type: 'circle', props: previewSnapshot.props },
+        },
+        finalPreview: { id: inter.tempId, type: 'circle', props: previewSnapshot.props },
+        errorMessage: 'Could not add circle.',
       });
-      if (!ack.ok) showToast(ack.error || 'Could not add circle.');
       return;
     }
 
     if (inter.mode === 'draw-stroke') {
       const simplified = simplifyStrokePoints(inter.points, 2, 1200);
-      if (simplified.length < 2) return;
-      const ack = await emitWithAck('object:create', {
-        boardId,
-        pageId: activePageIdRef.current,
-        clientOpId: generateUuid(),
-        objectId: inter.tempId,
-        type: 'stroke',
-        props: {
-          points: simplified,
-          stroke: strokeColorRef.current,
-          strokeWidth: strokeWidthRef.current,
-          offsetX: 0,
-          offsetY: 0,
+      if (simplified.length < 2) {
+        clearRemotePreview();
+        return;
+      }
+      const pageId = activePageIdRef.current;
+      const clientOpId = generateUuid();
+      const props = {
+        points: simplified,
+        stroke: strokeColorRef.current,
+        strokeWidth: strokeWidthRef.current,
+        offsetX: 0,
+        offsetY: 0,
+      };
+      await submitOptimisticMutation({
+        eventName: 'object:create',
+        payload: {
+          boardId,
+          pageId,
+          clientOpId,
+          objectId: inter.tempId,
+          type: 'stroke',
+          props,
         },
+        pendingOp: {
+          clientOpId,
+          kind: 'create',
+          objectId: inter.tempId,
+          pageId,
+          object: { id: inter.tempId, type: 'stroke', props },
+        },
+        finalPreview: { id: inter.tempId, type: 'stroke', props },
+        errorMessage: 'Could not save stroke.',
       });
-      if (!ack.ok) showToast(ack.error || 'Could not save stroke.');
       return;
     }
 
@@ -945,13 +1124,28 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
         inter.object.type === 'stroke'
           ? { offsetX: inter.lastProps.offsetX, offsetY: inter.lastProps.offsetY }
           : { x: inter.lastProps.x, y: inter.lastProps.y };
-      const ack = await emitWithAck('object:update', {
-        boardId,
-        clientOpId: generateUuid(),
-        objectId: inter.object.id,
-        patch,
+      const clientOpId = generateUuid();
+      await submitOptimisticMutation({
+        eventName: 'object:update',
+        payload: {
+          boardId,
+          clientOpId,
+          objectId: inter.object.id,
+          patch,
+        },
+        pendingOp: {
+          clientOpId,
+          kind: 'update',
+          objectId: inter.object.id,
+          patch,
+        },
+        finalPreview: {
+          id: inter.object.id,
+          type: inter.object.type,
+          props: inter.lastProps,
+        },
+        errorMessage: 'Could not move shape.',
       });
-      if (!ack.ok) showToast(ack.error || 'Could not move shape.');
       return;
     }
 
@@ -965,13 +1159,30 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
               w: inter.lastProps.w,
               h: inter.lastProps.h,
             };
-      const ack = await emitWithAck('object:update', {
-        boardId,
-        clientOpId: generateUuid(),
-        objectId: inter.object.id,
-        patch,
+      const clientOpId = generateUuid();
+      await submitOptimisticMutation({
+        eventName: 'object:update',
+        payload: {
+          boardId,
+          clientOpId,
+          objectId: inter.object.id,
+          patch,
+        },
+        pendingOp: {
+          clientOpId,
+          kind: 'update',
+          objectId: inter.object.id,
+          patch,
+        },
+        finalPreview: {
+          id: inter.object.id,
+          type: inter.object.type,
+          props: inter.lastProps,
+        },
+        errorMessage: 'Could not resize shape.',
       });
-      if (!ack.ok) showToast(ack.error || 'Could not resize shape.');
+    } else {
+      clearRemotePreview();
     }
   }
 

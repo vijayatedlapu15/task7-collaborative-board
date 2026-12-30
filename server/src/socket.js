@@ -145,10 +145,13 @@ export function attachSocket({ httpServer, db, presence }) {
     }
   });
 
-  async function notifyAllHistorySummaries(boardId) {
+  async function notifyAllHistorySummaries(boardId, precomputed = null) {
     const roomName = `board:${boardId}`;
     const sockets = await io.in(roomName).fetchSockets();
     const cache = new Map();
+    if (precomputed?.actorId && precomputed?.historySummary) {
+      cache.set(precomputed.actorId, precomputed.historySummary);
+    }
     for (const s of sockets) {
       const actorId = s.data.session.id;
       if (!cache.has(actorId)) {
@@ -163,6 +166,12 @@ export function attachSocket({ httpServer, db, presence }) {
         s.emit('history:state', { boardId, historySummary: summary });
       }
     }
+  }
+
+  function emitHistorySummariesAsync(boardId, precomputed = null) {
+    notifyAllHistorySummaries(boardId, precomputed).catch((err) => {
+      console.error('Failed to broadcast history summaries:', err);
+    });
   }
 
   function broadcastPresence(boardId) {
@@ -300,8 +309,12 @@ export function attachSocket({ httpServer, db, presence }) {
             boardId,
             event: result.event,
             object: result.object,
+            clientOpId: parsed.clientOpId,
           });
-          await notifyAllHistorySummaries(boardId);
+          emitHistorySummariesAsync(boardId, {
+            actorId: session.id,
+            historySummary: result.historySummary,
+          });
         }
         safeAck(ack, { ok: true, ...result });
       } catch (err) {
@@ -331,8 +344,12 @@ export function attachSocket({ httpServer, db, presence }) {
             boardId,
             event: result.event,
             object: result.object,
+            clientOpId: parsed.clientOpId,
           });
-          await notifyAllHistorySummaries(boardId);
+          emitHistorySummariesAsync(boardId, {
+            actorId: session.id,
+            historySummary: result.historySummary,
+          });
         }
         safeAck(ack, { ok: true, ...result });
       } catch (err) {
@@ -361,8 +378,12 @@ export function attachSocket({ httpServer, db, presence }) {
             boardId,
             event: result.event,
             object: result.object,
+            clientOpId: parsed.clientOpId,
           });
-          await notifyAllHistorySummaries(boardId);
+          emitHistorySummariesAsync(boardId, {
+            actorId: session.id,
+            historySummary: result.historySummary,
+          });
         }
         safeAck(ack, { ok: true, ...result });
       } catch (err) {
@@ -383,7 +404,10 @@ export function attachSocket({ httpServer, db, presence }) {
             event: result.event,
             object: result.object,
           });
-          await notifyAllHistorySummaries(boardId);
+          emitHistorySummariesAsync(boardId, {
+            actorId: session.id,
+            historySummary: result.historySummary,
+          });
         } else {
           socket.emit('history:state', { boardId, historySummary: result.historySummary });
         }
@@ -406,7 +430,10 @@ export function attachSocket({ httpServer, db, presence }) {
             event: result.event,
             object: result.object,
           });
-          await notifyAllHistorySummaries(boardId);
+          emitHistorySummariesAsync(boardId, {
+            actorId: session.id,
+            historySummary: result.historySummary,
+          });
         } else {
           socket.emit('history:state', { boardId, historySummary: result.historySummary });
         }
@@ -451,7 +478,7 @@ export function attachSocket({ httpServer, db, presence }) {
           event: result.event,
           createdPage: result.page,
         });
-        await notifyAllHistorySummaries(boardId);
+        emitHistorySummariesAsync(boardId);
         safeAck(ack, { ok: true, ...result });
       } catch (err) {
         safeAck(ack, toErrorPayload(err));
@@ -472,7 +499,7 @@ export function attachSocket({ httpServer, db, presence }) {
           event: result.event,
           deletedPageId: result.deletedPageId,
         });
-        await notifyAllHistorySummaries(boardId);
+        emitHistorySummariesAsync(boardId);
         safeAck(ack, { ok: true, ...result });
       } catch (err) {
         safeAck(ack, toErrorPayload(err));
