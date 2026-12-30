@@ -484,3 +484,121 @@ test('failed object:delete rolls back transaction cleanly and returns meaningful
     await rawDb.close();
   }
 });
+
+test('text object full lifecycle: create, edit, move, recolor, resize font, sync, undo, redo, delete, and validation', async () => {
+  const srv = await startTestServer();
+  let sockA;
+  let sockB;
+  try {
+    const sessA = await srv.api('/api/sessions', { method: 'POST', body: { nickname: 'Alice' } });
+    const sessB = await srv.api('/api/sessions', { method: 'POST', body: { nickname: 'Bob' } });
+    const createdBoard = await srv.api('/api/boards', {
+      method: 'POST',
+      token: sessA.json.sessionToken,
+      body: { title: 'Text Lifecycle Board' },
+    });
+    const boardId = createdBoard.json.board.id;
+    const pageId = createdBoard.json.pages[0].id;
+
+    sockA = await srv.connectSocket(sessA.json.sessionToken);
+    sockB = await srv.connectSocket(sessB.json.sessionToken);
+    await emitAck(sockA, 'board:join', { boardId });
+    await emitAck(sockB, 'board:join', { boardId });
+
+    // Empty / whitespace-only text must be rejected by Zod validation
+    const badText = await emitAck(sockA, 'object:create', {
+      boardId,
+      pageId,
+      clientOpId: crypto.randomUUID(),
+      objectId: crypto.randomUUID(),
+      type: 'text',
+      props: { x: 100, y: 100, text: '   ', fill: '#0f172a', fontSize: 22 },
+    });
+    assert.equal(badText.ok, false);
+    assert.equal(badText.status, 400);
+
+    // Create text -> syncs to Tab B
+    const textId = crypto.randomUUID();
+    const bCreateP = new Promise((r) => sockB.once('board:event', r));
+    const cAck = await emitAck(sockA, 'object:create', {
+      boardId,
+      pageId,
+      clientOpId: crypto.randomUUID(),
+      objectId: textId,
+      type: 'text',
+      props: { x: 120, y: 140, text: 'Initial note', fill: '#0f172a', fontSize: 22 },
+    });
+    assert.equal(cAck.ok, true);
+    const bCreate = await bCreateP;
+    assert.equal(bCreate.object.type, 'text');
+    assert.equal(bCreate.object.props.text, 'Initial note');
+
+    // Edit text content
+    const bEditP = new Promise((r) => sockB.once('board:event', r));
+    const eAck = await emitAck(sockA, 'object:update', {
+      boardId,
+      clientOpId: crypto.randomUUID(),
+      objectId: textId,
+      patch: { text: 'Updated note' },
+      title: 'Edit text',
+    });
+    assert.equal(eAck.ok, true);
+    assert.equal((await bEditP).object.props.text, 'Updated note');
+
+    // Move + recolor + fontSize update
+    const mAck = await emitAck(sockA, 'object:update', {
+      boardId,
+      clientOpId: crypto.randomUUID(),
+      objectId: textId,
+      patch: { x: 260, y: 210 },
+    });
+    assert.equal(mAck.ok, true);
+    assert.equal(mAck.object.props.x, 260);
+
+    const colAck = await emitAck(sockA, 'object:update', {
+      boardId,
+      clientOpId: crypto.randomUUID(),
+      objectId: textId,
+      patch: { fill: '#2563eb' },
+    });
+    assert.equal(colAck.ok, true);
+    assert.equal(colAck.object.props.fill, '#2563eb');
+
+    const fsAck = await emitAck(sockA, 'object:update', {
+      boardId,
+      clientOpId: crypto.randomUUID(),
+      objectId: textId,
+      patch: { fontSize: 32 },
+    });
+    assert.equal(fsAck.ok, true);
+    assert.equal(fsAck.object.props.fontSize, 32);
+
+    // Undo / Redo fontSize
+    const uFont = await emitAck(sockA, 'action:undo', { boardId });
+    assert.equal(uFont.ok, true);
+    assert.equal(uFont.object.props.fontSize, 22);
+    const rFont = await emitAck(sockA, 'action:redo', { boardId });
+    assert.equal(rFont.ok, true);
+    assert.equal(rFont.object.props.fontSize, 32);
+
+    // Delete + Undo delete persists cleanly
+    const delAck = await emitAck(sockA, 'object:delete', {
+      boardId,
+      clientOpId: crypto.randomUUID(),
+      objectId: textId,
+      title: 'Erase text',
+    });
+    assert.equal(delAck.ok, true);
+    assert.equal(delAck.object.deleted, true);
+
+    const undoDel = await emitAck(sockA, 'action:undo', { boardId });
+    assert.equal(undoDel.ok, true);
+    assert.equal(undoDel.object.deleted, false);
+    assert.equal(undoDel.object.props.text, 'Updated note');
+    assert.equal(undoDel.object.props.fill, '#2563eb');
+  } finally {
+    sockA?.disconnect();
+    sockB?.disconnect();
+    await srv.close();
+  }
+});

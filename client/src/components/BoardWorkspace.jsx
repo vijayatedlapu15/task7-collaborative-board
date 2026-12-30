@@ -106,6 +106,8 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
   const toastTimerRef = useRef(null);
   const historyOpenRef = useRef(historyOpen);
   const textAreaRef = useRef(null);
+  const textDraftRef = useRef(null);
+  const textDraftSettledRef = useRef(false);
   const loadedOnceRef = useRef(false);
 
   objectsByIdRef.current = objectsById;
@@ -117,6 +119,7 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
   selectedIdRef.current = selectedId;
   activePageIdRef.current = activePageId;
   historyOpenRef.current = historyOpen;
+  textDraftRef.current = textDraft;
 
   const showToast = useCallback((msg) => {
     setToast(msg);
@@ -686,12 +689,20 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
     };
   }, [handleUndo, handleRedo, handleDeleteSelected]);
 
-  // Focus text editor when opened
+  // Focus text editor reliably on the frame after pointerdown completes
   useEffect(() => {
-    if (textDraft && textAreaRef.current) {
-      textAreaRef.current.focus();
-    }
-  }, [textDraft?.wx, textDraft?.wy]);
+    if (!textDraft) return;
+    textDraftSettledRef.current = false;
+    const rafId = window.requestAnimationFrame(() => {
+      const el = textAreaRef.current;
+      if (el) {
+        el.focus();
+        const len = el.value.length;
+        el.setSelectionRange(len, len);
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [textDraft?.id]);
 
   function getPointerCoords(e) {
     const rect = canvasRef.current.getBoundingClientRect();
@@ -716,13 +727,61 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
     socketRef.current?.emit('object:preview:clear', { previewId });
   }
 
-  async function commitTextDraft() {
-    if (!textDraft) return;
-    const draft = textDraft;
+  function openTextDraft(draft) {
+    textDraftSettledRef.current = false;
+    const next = { ...draft, id: generateUuid() };
+    textDraftRef.current = next;
+    setTextDraft(next);
+  }
+
+  function cancelTextDraft() {
+    if (textDraftSettledRef.current || !textDraftRef.current) return;
+    textDraftSettledRef.current = true;
+    textDraftRef.current = null;
     setTextDraft(null);
+  }
+
+  async function commitTextDraft() {
+    if (textDraftSettledRef.current) return;
+    const draft = textDraftRef.current;
+    if (!draft) return;
+    textDraftSettledRef.current = true;
+    textDraftRef.current = null;
+    setTextDraft(null);
+
     const trimmed = draft.value.trim();
     if (!trimmed) return;
-    const pageId = activePageIdRef.current;
+
+    if (draft.editingObjectId) {
+      if (trimmed === draft.originalText) return;
+      const clientOpId = generateUuid();
+      await submitOptimisticMutation({
+        eventName: 'object:update',
+        payload: {
+          boardId,
+          clientOpId,
+          objectId: draft.editingObjectId,
+          patch: { text: trimmed },
+          title: 'Edit text',
+        },
+        pendingOp: {
+          clientOpId,
+          kind: 'update',
+          objectId: draft.editingObjectId,
+          pageId: draft.pageId,
+          patch: { text: trimmed },
+        },
+        finalPreview: {
+          id: draft.editingObjectId,
+          type: 'text',
+          props: { ...draft.originalProps, text: trimmed },
+        },
+        errorMessage: 'Could not update text.',
+      });
+      return;
+    }
+
+    const pageId = draft.pageId || activePageIdRef.current;
     const objectId = generateUuid();
     const clientOpId = generateUuid();
     const props = {
@@ -754,8 +813,38 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
     });
   }
 
+  function handleDoubleClick(e) {
+    if (!activePageId || toolRef.current !== 'select') return;
+    const { wx, wy } = getPointerCoords(e);
+    const hit = findTopObjectAt(pageObjects, wx, wy, 10 / cameraRef.current.zoom);
+    if (!hit || hit.type !== 'text') return;
+    if (hit.isOptimistic) {
+      showToast('Saving text — try again in a moment.');
+      return;
+    }
+    const screen = worldToScreen(hit.props.x, hit.props.y, cameraRef.current);
+    setSelectedId(hit.id);
+    openTextDraft({
+      wx: hit.props.x,
+      wy: hit.props.y,
+      sx: screen.x,
+      sy: screen.y,
+      value: hit.props.text,
+      pageId: hit.pageId,
+      editingObjectId: hit.id,
+      originalText: hit.props.text,
+      originalProps: { ...hit.props },
+    });
+  }
+
   function handlePointerDown(e) {
-    if (!activePageId || textDraft) return;
+    if (!activePageId) return;
+    if (textDraftRef.current) {
+      // Allow clicking outside the inline text editor to commit cleanly.
+      e.preventDefault();
+      commitTextDraft();
+      return;
+    }
     if (e.button === 1 || toolRef.current === 'hand' || spacePressed) {
       canvasRef.current.setPointerCapture(e.pointerId);
       interactionRef.current = {
@@ -773,7 +862,18 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
     const activeTool = toolRef.current;
 
     if (activeTool === 'text') {
-      setTextDraft({ wx, wy, sx, sy, value: '' });
+      // Prevent default canvas pointer/mouse focus transfer so the newly mounted
+      // textarea keeps focus instead of immediately blurring and closing.
+      e.preventDefault();
+      openTextDraft({
+        wx,
+        wy,
+        sx,
+        sy,
+        value: '',
+        pageId: activePageIdRef.current,
+        editingObjectId: null,
+      });
       return;
     }
 
@@ -1495,6 +1595,10 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
             onPointerCancel={handlePointerUp}
+            onDoubleClick={handleDoubleClick}
+            onMouseDown={(e) => {
+              if (toolRef.current === 'text') e.preventDefault();
+            }}
             onWheel={handleWheel}
           />
 
@@ -1526,24 +1630,40 @@ export function BoardWorkspace({ session, boardId, onBack, onAuthExpired }) {
           {/* Inline Text Tool Input */}
           {textDraft && (
             <textarea
+              key={textDraft.id}
               ref={textAreaRef}
               className="inline-text-editor"
               rows={2}
-              placeholder="Type text… (Enter to place)"
+              maxLength={500}
+              placeholder="Type text… (Enter to place, Esc to cancel)"
+              aria-label={textDraft.editingObjectId ? 'Edit text' : 'New text'}
               value={textDraft.value}
               style={{
-                left: Math.min(textDraft.sx, canvasSize.width - 180),
-                top: Math.min(textDraft.sy, canvasSize.height - 90),
-                color: strokeColor,
-                fontSize: `${Math.max(14, Math.min(28, 22 * camera.zoom))}px`,
+                left: Math.max(8, Math.min(textDraft.sx, Math.max(8, canvasSize.width - 190))),
+                top: Math.max(8, Math.min(textDraft.sy, Math.max(8, canvasSize.height - 96))),
+                color: textDraft.editingObjectId ? textDraft.originalProps?.fill || strokeColor : strokeColor,
+                fontSize: `${Math.max(14, Math.min(28, (textDraft.originalProps?.fontSize || 22) * camera.zoom))}px`,
               }}
-              onChange={(e) => setTextDraft((prev) => ({ ...prev, value: e.target.value }))}
+              onPointerDown={(e) => e.stopPropagation()}
+              onMouseDown={(e) => e.stopPropagation()}
+              onChange={(e) => {
+                const value = e.target.value;
+                setTextDraft((prev) => {
+                  if (!prev) return prev;
+                  const next = { ...prev, value };
+                  textDraftRef.current = next;
+                  return next;
+                });
+              }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault();
+                  e.stopPropagation();
                   commitTextDraft();
                 } else if (e.key === 'Escape') {
-                  setTextDraft(null);
+                  e.preventDefault();
+                  e.stopPropagation();
+                  cancelTextDraft();
                 }
               }}
               onBlur={commitTextDraft}
